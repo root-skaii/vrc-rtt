@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure & Build (No-Vulkan CI selftest)
+        run: |
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DVRCRTT_ENABLE_VULKAN=OFF -DVRCRTT_BUILD_WHISPER=OFF -DVRCRTT_LTO=OFF
+          cmake --build build/ci --target vrc_rtt_selftest vrc-rtt
+      - name: Run headless self-tests
+        run: ctest --test-dir build/ci --output-on-failure

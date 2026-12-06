@@ -1,0 +1,540 @@
+#include "ui/shell.hpp"
+
+#include "core/languages.hpp"
+#include "core/log.hpp"
+#include "core/paths.hpp"
+#include "core/text.hpp"
+#include "ui/panel.hpp"
+
+#include <algorithm>
+#include <format>
+
+namespace vrctt::ui {
+
+using namespace strata;
+
+Shell::Shell(platform::Window&      win,
+             platform::HudWindow&   hud,
+             const Theme&           theme,
+             core::Settings&        settings,
+             core::EnvConfig&       env,
+             core::Glossary&        glossary,
+             core::ModelManager&    models,
+             pipeline::Coordinator& coord)
+    : win_{win}, hud_{hud}, theme_{theme}, settings_{settings}, env_{env},
+      glossary_{glossary}, models_{models}, coord_{coord}
+{
+    sync_env_buffers_from_config();
+
+    log_buf_.view.show_time = true;
+    log_buf_.view.clock     = true;
+    log_buf_.view.wrap      = true;
+
+    refresh_audio_devices();
+}
+
+void Shell::sync_env_buffers_from_config()
+{
+    env_dashscope_key_        = env_.dashscope_api_key;
+    env_dashscope_region_     = (core::text::to_lower_ascii(env_.dashscope_region) == "cn") ? 1 : 0;
+    env_dashscope_mt_model_   = env_.dashscope_mt_model.empty() ? "qwen-mt-flash" : env_.dashscope_mt_model;
+    env_dashscope_chat_model_ = env_.dashscope_chat_model.empty() ? "qwen-flash" : env_.dashscope_chat_model;
+    env_opencode_key_         = env_.opencode_api_key;
+    env_opencode_url_         = env_.opencode_base_url;
+    env_opencode_model_       = env_.opencode_model;
+    env_custom_url_           = env_.openai_compat_base_url;
+    env_custom_key_           = env_.openai_compat_api_key;
+    env_custom_model_         = env_.openai_compat_model;
+}
+
+void Shell::apply_env_buffers_to_config()
+{
+    env_.dashscope_api_key      = std::string{core::text::trim(env_dashscope_key_)};
+    env_.dashscope_region       = (env_dashscope_region_ == 1) ? "cn" : "intl";
+    env_.dashscope_mt_model     = std::string{core::text::trim(env_dashscope_mt_model_)};
+    env_.dashscope_chat_model   = std::string{core::text::trim(env_dashscope_chat_model_)};
+    env_.opencode_api_key       = std::string{core::text::trim(env_opencode_key_)};
+    env_.opencode_base_url      = std::string{core::text::trim(env_opencode_url_)};
+    env_.opencode_model         = std::string{core::text::trim(env_opencode_model_)};
+    env_.openai_compat_api_key  = std::string{core::text::trim(env_custom_key_)};
+    env_.openai_compat_base_url = std::string{core::text::trim(env_custom_url_)};
+    env_.openai_compat_model    = std::string{core::text::trim(env_custom_model_)};
+}
+
+void Shell::refresh_audio_devices()
+{
+    devices_ = audio::enumerate_audio_devices();
+    audio::AudioDeviceInfo def_mic{"", "System Default Microphone", settings_.mic_device_id.empty()};
+    devices_.capture_devices.insert(devices_.capture_devices.begin(), std::move(def_mic));
+
+    audio::AudioDeviceInfo def_spk{"", "System Default Output", settings_.speaker_device_id.empty()};
+    devices_.render_devices.insert(devices_.render_devices.begin(), std::move(def_spk));
+
+    mic_idx_ = 0;
+    for (std::size_t i = 0; i < devices_.capture_devices.size(); ++i) {
+        if (!settings_.mic_device_id.empty() && devices_.capture_devices[i].id == settings_.mic_device_id) {
+            mic_idx_ = static_cast<int>(i);
+            break;
+        }
+    }
+    spk_idx_ = 0;
+    for (std::size_t i = 0; i < devices_.render_devices.size(); ++i) {
+        if (!settings_.speaker_device_id.empty() && devices_.render_devices[i].id == settings_.speaker_device_id) {
+            spk_idx_ = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
+void Shell::refresh_tts_devices()
+{
+    tts_enum_loaded_ = true;
+    tts_voices_      = audio::enumerate_windows_tts_voices();
+    tts_voice_labels_.clear();
+    tts_voice_labels_.emplace_back("Auto (Match Language)");
+    tts_voice_idx_ = 0;
+    for (std::size_t i = 0; i < tts_voices_.size(); ++i) {
+        const auto& v = tts_voices_[i];
+        tts_voice_labels_.push_back(v.is_onecore ? std::format("{} [OneCore]", v.name) : v.name);
+        if (!settings_.tts_voice.empty() &&
+            (v.name == settings_.tts_voice || v.id == settings_.tts_voice)) {
+            tts_voice_idx_ = static_cast<int>(i) + 1;
+        }
+    }
+
+    tts_outputs_ = audio::enumerate_tts_output_devices();
+    tts_out_idx_ = 0;
+    for (std::size_t i = 0; i < tts_outputs_.size(); ++i) {
+        if (!settings_.tts_output_device.empty() && tts_outputs_[i] == settings_.tts_output_device) {
+            tts_out_idx_ = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
+platform::HitZone Shell::hit_test(vec2 pt) const
+{
+    return title_bar_.hit_test(pt);
+}
+
+void Shell::toggle_mic()
+{
+    settings_.mic_enabled = !settings_.mic_enabled;
+    (void)settings_.save(core::paths::settings_file());
+    coord_.apply_audio_and_osc_settings();
+}
+
+void Shell::toggle_peer()
+{
+    settings_.peer_enabled = !settings_.peer_enabled;
+    (void)settings_.save(core::paths::settings_file());
+    coord_.apply_audio_and_osc_settings();
+}
+
+void Shell::toggle_hud()
+{
+    settings_.show_hud = !settings_.show_hud;
+    hud_.set_visible(settings_.show_hud);
+    (void)settings_.save(core::paths::settings_file());
+}
+
+void Shell::toggle_compact()
+{
+    settings_.live_compact_mode = !settings_.live_compact_mode;
+    (void)settings_.save(core::paths::settings_file());
+}
+
+void Shell::reconcile_asr_for_languages()
+{
+    const auto& ml = core::find_language(settings_.my_language);
+    const auto& tl = core::find_language(settings_.target_language);
+
+    if (const auto* cur_mic = models_.find(settings_.active_whisper_id);
+        cur_mic && !cur_mic->supports_language(ml.code)) {
+        settings_.active_whisper_id = std::string{ml.recommended_asr_id};
+    }
+    const std::string eff_peer = settings_.effective_peer_asr_id();
+    if (const auto* cur_peer = models_.find(eff_peer);
+        cur_peer && !cur_peer->supports_language(tl.code)) {
+        settings_.active_peer_asr_id = (tl.recommended_asr_id == settings_.active_whisper_id)
+            ? std::string{}
+            : std::string{tl.recommended_asr_id};
+    }
+    if (settings_.active_peer_asr_id == settings_.active_whisper_id) {
+        settings_.active_peer_asr_id.clear();
+    }
+    settings_.save_current_pair_profile();
+    (void)settings_.save(core::paths::settings_file());
+    coord_.apply_audio_and_osc_settings();
+    coord_.reload_asr_models();
+}
+
+void Shell::select_language_pair(std::string_view my_code, std::string_view tgt_code)
+{
+    const auto& ml = core::find_language(my_code);
+    const auto& tl = core::find_language(tgt_code);
+    if (settings_.my_language == ml.code && settings_.target_language == tl.code) { return; }
+    settings_.save_current_pair_profile();
+    settings_.my_language     = std::string{ml.code};
+    settings_.target_language = std::string{tl.code};
+    (void)settings_.apply_pair_profile(ml.code, tl.code);
+    reconcile_asr_for_languages();
+}
+
+void Shell::swap_languages()
+{
+    settings_.save_current_pair_profile();
+    std::swap(settings_.my_language, settings_.target_language);
+    if (!settings_.apply_pair_profile(settings_.my_language, settings_.target_language)) {
+        if (!settings_.active_peer_asr_id.empty()) {
+            std::swap(settings_.active_whisper_id, settings_.active_peer_asr_id);
+        }
+    }
+    reconcile_asr_for_languages();
+}
+
+void Shell::drain_finished_downloads()
+{
+    std::vector<FinishedDownload> batch;
+    {
+        const std::lock_guard lock{finished_dl_mu_};
+        batch.swap(finished_downloads_);
+    }
+    if (batch.empty()) { return; }
+
+    bool reload_asr = false;
+    bool save_cfg   = false;
+    for (const auto& fd : batch) {
+        if (fd.kind == core::ModelKind::whisper_asr) {
+            const auto* entry = models_.find(fd.id);
+            const bool  scoped        = entry && !entry->supported_lang.empty();
+            const bool  supports_mic  = !entry || entry->supports_language(settings_.my_language);
+            const bool  supports_peer = !entry || entry->supports_language(settings_.target_language);
+            const bool  for_peer_only = scoped && supports_peer && !supports_mic;
+            const bool  for_mic_only  = scoped && supports_mic && !supports_peer;
+
+            if (for_peer_only || (!scoped && models_s2t_tab_ == 1)) {
+                settings_.active_peer_asr_id = (fd.id == settings_.active_whisper_id) ? std::string{} : fd.id;
+            } else if (for_mic_only) {
+                if (settings_.active_peer_asr_id.empty()) {
+                    if (const auto* prev = models_.find(settings_.active_whisper_id);
+                        prev && prev->supports_language(settings_.target_language)) {
+                        settings_.active_peer_asr_id = settings_.active_whisper_id;
+                    }
+                }
+                settings_.active_whisper_id = fd.id;
+            } else {
+                settings_.active_whisper_id = fd.id;
+                if (settings_.active_peer_asr_id == settings_.active_whisper_id) {
+                    settings_.active_peer_asr_id.clear();
+                }
+            }
+            save_cfg   = true;
+            reload_asr = true;
+        } else if (fd.kind == core::ModelKind::silero_vad) {
+            settings_.active_vad_id = fd.id;
+            save_cfg                = true;
+            reload_asr              = true;
+        } else if (fd.kind == core::ModelKind::local_llm_gguf) {
+            settings_.active_local_llm_id = fd.id;
+            save_cfg                      = true;
+        } else if (fd.kind == core::ModelKind::llama_runtime &&
+                   (settings_.active_whisper_id.starts_with("qwen3-asr-") ||
+                    settings_.effective_peer_asr_id().starts_with("qwen3-asr-"))) {
+            reload_asr = true;
+        }
+    }
+    if (save_cfg) { (void)settings_.save(core::paths::settings_file()); }
+    if (reload_asr) { coord_.reload_asr_models(); }
+}
+
+void Shell::init_gpu_assets(strata::d3d11_renderer& renderer)
+{
+    (void)flags_.upload(renderer);
+}
+
+void Shell::release_gpu_assets(strata::d3d11_renderer* renderer) noexcept
+{
+    flags_.reset(renderer);
+}
+
+bool Shell::draw_language_picker(Painter&         p,
+                                 std::string_view id,
+                                 std::string_view current_code,
+                                 std::string&     selected_code,
+                                 bool             show_full_name,
+                                 std::string_view tooltip_text)
+{
+    context&       ui      = p.ui();
+    const Palette& pal     = p.pal();
+    const auto&    cur     = core::find_language(current_code);
+    const std::string pop_id = std::format("{}_pop", id);
+    const bool     is_open = ui.popup_open(pop_id);
+
+    const float       h   = ui.frame_height();
+    const item_result res = ui.custom_item(id, {0.0f, h});
+    const rect        r   = res.bounds;
+
+    const color bg     = is_open ? pal.card : (res.hovered ? theme_.style().widget_hover : pal.raised);
+    const color border = is_open ? pal.accent : (res.hovered ? pal.accent.scaled_alpha(0.6f) : theme_.style().widget_border);
+    p.dl().rect_filled(r, bg, tokens::radius_sm);
+    p.dl().rect_outline(r, border, tokens::radius_sm, 1.0f);
+
+    // Left: crisp 18x12 colored flag
+    const rect flag_r = rect::from_size({r.min.x + 8.0f, std::round(r.center().y - 6.0f)}, {18.0f, 12.0f});
+    p.draw_flag(flag_r, cur.code, 2.0f);
+
+    // Right: chevron down
+    const rect chev_r{{r.max.x - 20.0f, r.min.y}, {r.max.x - 4.0f, r.max.y}};
+    p.glyph_center(chev_r, glyph::chevron_d, is_open ? pal.accent_hover : pal.text_dim, p.fonts().tile);
+
+    // Middle: code or full name
+    const rect txt_r{{flag_r.max.x + 6.0f, r.min.y}, {chev_r.min.x - 2.0f, r.max.y}};
+    const std::string_view lbl = show_full_name ? cur.name : cur.short_code;
+    p.text_left(txt_r, lbl, pal.text, show_full_name ? p.fonts().body : p.fonts().bold);
+
+    if (res.hovered && !is_open && !tooltip_text.empty()) {
+        ui.tooltip(tooltip_text);
+    }
+    if (res.pressed) {
+        lang_search_.clear();
+        focus_lang_search_ = true;
+        ui.toggle_popup(pop_id);
+    }
+
+    bool changed = false;
+    if (auto pop = ui.popup(pop_id, 280.0f)) {
+        if (focus_lang_search_) {
+            ui.request_text_focus("##lang_q");
+            focus_lang_search_ = false;
+        }
+        ui.set_next_item_width(-1.0f);
+        (void)ui.search_input("##lang_q", lang_search_, "Search language or code...");
+        const bool enter_pick = ui.item_focused() && ui.input_submitted();
+
+        const std::string q_raw  = std::string{core::text::trim(lang_search_)};
+        const std::string q_fold = core::text::to_lower_ascii(q_raw);
+        const auto        langs  = core::supported_languages();
+
+        std::vector<std::size_t> matches;
+        matches.reserve(langs.size());
+        for (std::size_t i = 0; i < langs.size(); ++i) {
+            const auto& l = langs[i];
+            if (q_raw.empty()) {
+                matches.push_back(i);
+                continue;
+            }
+            const bool hit = core::text::to_lower_ascii(l.name).find(q_fold) != std::string::npos ||
+                             core::text::to_lower_ascii(l.code).find(q_fold) != std::string::npos ||
+                             core::text::to_lower_ascii(l.short_code).find(q_fold) != std::string::npos ||
+                             core::text::to_lower_ascii(l.native_name).find(q_fold) != std::string::npos ||
+                             l.native_name.find(q_raw) != std::string_view::npos ||
+                             l.zh_name.find(q_raw) != std::string_view::npos;
+            if (hit) { matches.push_back(i); }
+        }
+
+        if (enter_pick && !matches.empty()) {
+            selected_code = std::string{langs[matches.front()].code};
+            changed       = true;
+            ui.close_popup();
+        } else if (auto sc = ui.child("##lang_scroll", {0.0f, 248.0f}, child_flags::no_padding)) {
+            if (matches.empty()) {
+                auto cf = ui.with_font(fonts_.caption);
+                ui.text_dim("No matching languages");
+            } else {
+                for (const std::size_t idx : matches) {
+                    const auto& l   = langs[idx];
+                    const bool  sel = (l.code == current_code);
+                    const item_result row = ui.custom_item(std::format("##li_{}", l.code), {0.0f, 30.0f});
+                    const rect        rr  = row.bounds;
+
+                    if (sel) {
+                        p.dl().rect_filled(rr, pal.accent_soft, tokens::radius_sm);
+                    } else if (row.hovered) {
+                        p.dl().rect_filled(rr, pal.hover, tokens::radius_sm);
+                    }
+
+                    const rect fr = rect::from_size({rr.min.x + 8.0f, std::round(rr.center().y - 7.0f)}, {21.0f, 14.0f});
+                    p.draw_flag(fr, l.code, 2.0f);
+
+                    // Right side: short code (+ check icon when selected)
+                    const float code_w = 28.0f;
+                    const rect  code_r{{rr.max.x - code_w - 6.0f, rr.min.y}, {rr.max.x - 6.0f, rr.max.y}};
+                    p.text_right(code_r, l.short_code, sel ? pal.accent_hover : pal.text_faint, p.fonts().caption);
+
+                    float text_max_x = code_r.min.x - 4.0f;
+                    if (sel) {
+                        const rect chk_r{{text_max_x - 16.0f, rr.min.y}, {text_max_x, rr.max.y}};
+                        p.glyph_center(chk_r, glyph::check, pal.accent_hover, p.fonts().tile);
+                        text_max_x = chk_r.min.x - 2.0f;
+                    }
+
+                    const std::string label = (l.native_name == l.name)
+                        ? std::string{l.name}
+                        : std::format("{} · {}", l.name, l.native_name);
+                    p.text_left({{fr.max.x + 8.0f, rr.min.y}, {text_max_x, rr.max.y}},
+                                label, sel ? pal.text : (row.hovered ? pal.text : pal.text_dim),
+                                sel ? p.fonts().bold : p.fonts().body);
+
+                    if (row.pressed) {
+                        selected_code = std::string{l.code};
+                        changed       = true;
+                        ui.close_popup();
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+void Shell::frame(context& ui)
+{
+    (void)core::log::drain(log_buf_);
+    drain_finished_downloads();
+    coord_.poll_global_hotkeys();
+
+    // Drain any pending voice-typing draft into composer cleanly.
+    if (std::string draft = coord_.take_voice_draft(); !draft.empty()) {
+        if (!compose_input_.empty() && compose_input_.back() != ' ') { compose_input_.push_back(' '); }
+        compose_input_ += draft;
+        focus_compose_next_ = true;
+    }
+
+    const pipeline::PipelineSnapshot snap = coord_.snapshot();
+    Painter                          p{ui, theme_, fonts_, &flags_};
+    const Palette&                   pal = theme_.pal();
+    const Metrics&                   m   = theme_.metrics();
+    const vec2                       ds  = ui.display_size();
+
+    // Global window shortcuts (Ctrl+shortcuts work anywhere)
+    if (ui.key_pressed(key::m, true, false, false)) { toggle_mic(); }
+    if (ui.key_pressed(key::l, true, false, false)) { toggle_peer(); }
+    if (ui.key_pressed(key::h, true, false, false)) { toggle_hud(); }
+    if (ui.key_pressed(key::h, true, true, false)) {
+        settings_.hud_click_through = !settings_.hud_click_through;
+        hud_.set_click_through(settings_.hud_click_through);
+        (void)settings_.save(core::paths::settings_file());
+    }
+    if (ui.key_pressed(key::d1, true, false, false)) { tab_ = NavTab::live; }
+    if (ui.key_pressed(key::d2, true, false, false)) { tab_ = NavTab::providers; }
+    if (ui.key_pressed(key::d3, true, false, false)) { tab_ = NavTab::models; }
+    if (ui.key_pressed(key::d4, true, false, false)) { tab_ = NavTab::settings; }
+    if (ui.key_pressed(key::d5, true, false, false)) { tab_ = NavTab::diagnostics; }
+
+    ui.draw().rect_filled({{0.0f, 0.0f}, ds}, pal.window);
+
+    // 1. Custom Frameless Title Bar
+    const rect tb_rect{{0.0f, 0.0f}, {ds.x, m.title_bar}};
+    title_bar_.frame(p, win_, settings_, snap, tb_rect, {
+        .on_toggle_hud     = [this] { toggle_hud(); },
+        .on_toggle_compact = [this] { toggle_compact(); },
+    });
+
+    // 2. Left Slim Navigation Rail
+    const rect rail_rect{{0.0f, m.title_bar}, {m.rail_width, ds.y}};
+    draw_rail(p, rail_rect);
+
+    // 3. Active Page Workspace (each tab owns its exact static/scroll panels so no nested scrollboxes occur)
+    const rect body_rect{{m.rail_width, m.title_bar}, ds};
+    switch (tab_) {
+    case NavTab::live:
+        draw_live_view(p, snap, body_rect);
+        break;
+    case NavTab::providers: {
+        PanelScope body{ui, "##ws_providers", body_rect, tokens::space_lg, tokens::space_md};
+        if (body) { draw_providers_view(p, snap); }
+        break;
+    }
+    case NavTab::models: {
+        PanelScope body{ui, "##ws_models", body_rect, tokens::space_lg, tokens::space_md};
+        if (body) { draw_models_view(p, snap); }
+        break;
+    }
+    case NavTab::settings:
+        draw_glossary_settings_view(p, snap, body_rect);
+        break;
+    case NavTab::diagnostics: {
+        PanelScope body{ui, "##ws_diag", body_rect, tokens::space_lg, tokens::space_md};
+        if (body) { draw_diagnostics_view(p, snap); }
+        break;
+    }
+    }
+
+    // Confirm delete model modal (so accidental clicks never wipe a multi-hundred MB model)
+    if (!pending_delete_id_.empty()) {
+        const auto* entry = models_.find(pending_delete_id_);
+        const std::string msg = entry
+            ? std::format("Delete '{}' from disk?\nYou can re-download it anytime.", entry->name)
+            : "Delete selected model?";
+        const int ans = ui.dialog("Delete Model", msg, {"Delete", "Cancel"});
+        if (ans == 1) {
+            std::string err;
+            if (coord_.delete_model_safely(pending_delete_id_, &err)) {
+                ui.toast("Deleted", entry ? entry->name : "Model deleted", toast_kind::info, 2.5f);
+            } else {
+                ui.toast("Delete Failed", err, toast_kind::error, 4.0f);
+            }
+            pending_delete_id_.clear();
+        } else if (ans == 2 || ans == -1) {
+            pending_delete_id_.clear();
+        }
+    }
+}
+
+void Shell::draw_rail(Painter& p, const rect& area)
+{
+    context&       ui  = p.ui();
+    const Palette& pal = p.pal();
+
+    PanelScope rail{ui, "##rail", area, 7.0f, 4.0f};
+    p.dl().rect_filled(area, pal.rail);
+    p.dl().rect_filled({{area.max.x - 1.0f, area.min.y}, area.max}, pal.divider);
+
+    struct RailItem {
+        NavTab           id;
+        char32_t         icon;
+        std::string_view label;
+        std::string_view tip;
+    };
+
+    const RailItem items[] = {
+        {NavTab::live,        glyph::chat,        "Live",     "Live Conversation (Ctrl+1)"},
+        {NavTab::providers,   glyph::globe,       "Engines",  "Translation Providers & API Keys (Ctrl+2)"},
+        {NavTab::models,      glyph::models,      "Models",   "Local Speech & GGUF Models (Ctrl+3)"},
+        {NavTab::settings,    glyph::settings,    "Settings", "Audio, VRChat, HUD & Glossary (Ctrl+4)"},
+        {NavTab::diagnostics, glyph::diagnostics, "Logs",     "Latency Telemetry & Logs (Ctrl+5)"},
+    };
+
+    const bool dl_busy = !models_.active_downloads().empty();
+
+    for (const auto& item : items) {
+        const bool        active = (tab_ == item.id);
+        const std::string id_str = std::format("##rail_{}", static_cast<int>(item.id));
+        const item_result res    = ui.custom_item(id_str, {44.0f, 44.0f});
+        const rect        box    = res.bounds;
+
+        if (active) {
+            p.dl().rect_filled(box, pal.accent_soft, tokens::radius_md);
+            p.dl().rect_filled({{area.min.x + 1.5f, box.min.y + 10.0f}, {area.min.x + 4.0f, box.max.y - 10.0f}},
+                               pal.accent, 1.25f);
+        } else if (res.hovered) {
+            p.dl().rect_filled(box, res.held ? pal.pressed : pal.hover, tokens::radius_md);
+        }
+
+        const rect icon_r{{box.min.x, box.min.y + 5.0f}, {box.max.x, box.min.y + 25.0f}};
+        p.glyph_center(icon_r, item.icon, active ? pal.accent_hover : (res.hovered ? pal.text : pal.text_dim));
+
+        const rect lbl_r{{box.min.x, box.min.y + 25.0f}, {box.max.x, box.max.y - 4.0f}};
+        p.text_center(lbl_r, item.label, active ? pal.accent_hover : (res.hovered ? pal.text : pal.text_dim), fonts_.caption);
+
+        if (item.id == NavTab::models && dl_busy) {
+            p.dl().circle_filled({box.max.x - 7.0f, box.min.y + 7.0f}, 3.0f, pal.warning);
+        }
+
+        if (res.hovered) { ui.tooltip(item.tip); }
+        if (res.pressed) { tab_ = item.id; }
+    }
+}
+
+} // namespace vrctt::ui

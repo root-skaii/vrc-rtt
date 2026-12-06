@@ -1,0 +1,129 @@
+set(VRCRTT_CORE_SOURCES
+    core/crash.cpp
+    core/env.cpp
+    core/glossary.cpp
+    core/http_client.cpp
+    core/json.cpp
+    core/languages.cpp
+    core/log.cpp
+    core/models.cpp
+    core/paths.cpp
+    core/session_store.cpp
+    core/settings.cpp
+    core/sysinfo.cpp
+    core/text.cpp
+    audio/noise_suppressor.cpp
+    audio/resampler.cpp
+    audio/tts_engine.cpp
+    audio/wasapi_capture.cpp
+    asr/hallucination_filter.cpp
+    asr/qwen_asr_engine.cpp
+    asr/vad_segmenter.cpp
+    asr/whisper_engine.cpp
+    platform/job_object.cpp
+    platform/screen_bounds.cpp
+    translate/google_translator.cpp
+    translate/llama_server_mgr.cpp
+    translate/openai_translator.cpp
+    translate/prompt_builder.cpp
+    translate/router.cpp
+    osc/osc_packet.cpp
+    osc/osc_query.cpp
+    osc/vrchat_osc.cpp
+    pipeline/coordinator.cpp
+)
+
+set(VRCRTT_UI_SOURCES
+    platform/gpu.cpp
+    platform/hud_window.cpp
+    platform/instance.cpp
+    platform/window.cpp
+    ui/diagnostics_view.cpp
+    ui/flags.cpp
+    ui/fonts.cpp
+    ui/glossary_view.cpp
+    ui/live_view.cpp
+    ui/models_view.cpp
+    ui/painter.cpp
+    ui/providers_view.cpp
+    ui/shell.cpp
+    ui/theme.cpp
+    ui/title_bar.cpp
+)
+
+add_executable(vrc-rtt WIN32
+    main.cpp
+    ${VRCRTT_CORE_SOURCES}
+    ${VRCRTT_UI_SOURCES}
+    "${CMAKE_CURRENT_SOURCE_DIR}/vrc_rtt.manifest"
+)
+
+target_include_directories(vrc-rtt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vrc-rtt PRIVATE
+    strata::strata
+    vrc_rtt_options
+    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
+    shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
+)
+
+if(VRCRTT_BUILD_WHISPER)
+    target_link_libraries(vrc-rtt PRIVATE whisper_headers)
+    target_compile_definitions(vrc-rtt PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
+    add_custom_command(TARGET vrc-rtt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${VRCRTT_WHISPER_STAGE_DIR}/bin"
+                "$<TARGET_FILE_DIR:vrc-rtt>"
+        COMMENT "Staging whisper.cpp + ggml runtime DLLs"
+    )
+endif()
+
+add_executable(vrc_rtt_selftest
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/selftest.cpp"
+    ${VRCRTT_CORE_SOURCES}
+)
+target_include_directories(vrc_rtt_selftest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vrc_rtt_selftest PRIVATE
+    strata::strata
+    vrc_rtt_options
+    shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
+)
+if(VRCRTT_BUILD_WHISPER)
+    target_link_libraries(vrc_rtt_selftest PRIVATE whisper_headers)
+    target_compile_definitions(vrc_rtt_selftest PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
+endif()
+
+add_test(NAME vrc_rtt_selftest COMMAND vrc_rtt_selftest)
+
+add_executable(vrc_rtt_ui_lint
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/ui_lint.cpp"
+    ${VRCRTT_CORE_SOURCES}
+    ${VRCRTT_UI_SOURCES}
+)
+target_include_directories(vrc_rtt_ui_lint PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vrc_rtt_ui_lint PRIVATE
+    strata::strata
+    vrc_rtt_options
+    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
+    shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
+)
+if(VRCRTT_BUILD_WHISPER)
+    target_link_libraries(vrc_rtt_ui_lint PRIVATE whisper_headers)
+    target_compile_definitions(vrc_rtt_ui_lint PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
+endif()
+
+add_test(NAME vrc_rtt_ui_lint COMMAND vrc_rtt_ui_lint)
+
+add_executable(vrc_rtt_bench
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/bench_cli.cpp"
+    ${VRCRTT_CORE_SOURCES}
+)
+target_include_directories(vrc_rtt_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vrc_rtt_bench PRIVATE
+    strata::strata
+    vrc_rtt_options
+    shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
+)
+if(VRCRTT_BUILD_WHISPER)
+    target_link_libraries(vrc_rtt_bench PRIVATE whisper_headers)
+    target_compile_definitions(vrc_rtt_bench PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
+endif()

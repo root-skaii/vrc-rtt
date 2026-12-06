@@ -1,0 +1,1587 @@
+#include "pipeline/coordinator.hpp"
+
+#include "asr/hallucination_filter.hpp"
+#include "audio/resampler.hpp"
+#include "core/http_client.hpp"
+#include "core/languages.hpp"
+#include "core/log.hpp"
+#include "core/paths.hpp"
+#include "core/text.hpp"
+#include "translate/prompt_builder.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <format>
+
+namespace vrctt::pipeline {
+
+namespace {
+
+bool is_latin_language(std::string_view code) noexcept
+{
+    return code == "en" || code == "de" || code == "fr" || code == "es";
+}
+
+bool is_already_target_language(std::string_view utf8, std::string_view my_lang, std::string_view tgt_lang) noexcept
+{
+    if (utf8.empty() || my_lang == tgt_lang) { return false; }
+
+    bool has_cyrillic = false;
+    bool has_kana     = false;
+    bool has_han      = false;
+    bool has_hangul   = false;
+    bool has_latin    = false;
+
+    for (std::size_t i = 0; i < utf8.size();) {
+        const auto b0 = static_cast<unsigned char>(utf8[i]);
+        char32_t   cp = 0;
+        if (b0 < 0x80u) {
+            cp = b0;
+            ++i;
+        } else if ((b0 & 0xe0u) == 0xc0u && i + 1 < utf8.size()) {
+            cp = (static_cast<char32_t>(b0 & 0x1fu) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3fu);
+            i += 2;
+        } else if ((b0 & 0xf0u) == 0xe0u && i + 2 < utf8.size()) {
+            cp = (static_cast<char32_t>(b0 & 0x0fu) << 12) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3fu) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3fu);
+            i += 3;
+        } else if ((b0 & 0xf8u) == 0xf0u && i + 3 < utf8.size()) {
+            i += 4;
+            continue;
+        } else {
+            ++i;
+            continue;
+        }
+
+        if (cp >= 0x0400u && cp <= 0x04FFu) {
+            has_cyrillic = true;
+        } else if ((cp >= 0x3040u && cp <= 0x309Fu) || (cp >= 0x30A0u && cp <= 0x30FFu) ||
+                   (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
+            has_kana = true;
+        } else if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
+            has_han = true;
+        } else if ((cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+                   (cp >= 0x3130u && cp <= 0x318Fu)) {
+            has_hangul = true;
+        } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0u && cp <= 0x024Fu)) {
+            has_latin = true;
+        }
+    }
+
+    const bool my_is_latin = is_latin_language(my_lang);
+    if (tgt_lang == "ja") {
+        if (my_lang == "zh") {
+            return has_kana && !has_cyrillic && !has_hangul;
+        }
+        return (has_kana || has_han) && !has_cyrillic && !has_hangul && (!my_is_latin || !has_latin);
+    }
+    if (tgt_lang == "ru") {
+        return has_cyrillic && !has_kana && !has_hangul && (my_lang != "zh" || !has_han) &&
+               (!my_is_latin || !has_latin);
+    }
+    if (tgt_lang == "ko") {
+        return has_hangul && !has_cyrillic && !has_kana && (my_lang != "zh" || !has_han) &&
+               (!my_is_latin || !has_latin);
+    }
+    if (tgt_lang == "zh") {
+        return has_han && !has_kana && !has_cyrillic && !has_hangul && (!my_is_latin || !has_latin);
+    }
+    if (is_latin_language(tgt_lang) && !my_is_latin) {
+        return has_latin && !has_cyrillic && !has_kana && !has_han && !has_hangul;
+    }
+    return false;
+}
+
+void push_metric_ring(std::vector<float>& ring, float v, std::size_t cap = 64)
+{
+    if (ring.size() >= cap) { ring.erase(ring.begin()); }
+    ring.push_back(v);
+}
+
+bool chord_held_global(const strata::key_chord& c) noexcept
+{
+    if (!c.bound()) { return false; }
+    const int vk = static_cast<int>(c.key);
+    if ((::GetAsyncKeyState(vk) & 0x8000) == 0) { return false; }
+    if (c.ctrl && (::GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0) { return false; }
+    if (c.shift && (::GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0) { return false; }
+    if (c.alt && (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) { return false; }
+    return true;
+}
+
+std::int64_t steady_now_ms() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string build_models_endpoint(std::string_view base_url)
+{
+    std::string base{core::text::trim(base_url)};
+    while (!base.empty() && base.back() == '/') { base.pop_back(); }
+    constexpr std::string_view k_chat_suffix = "/chat/completions";
+    if (base.ends_with(k_chat_suffix)) {
+        base.erase(base.size() - k_chat_suffix.size());
+    }
+    if (base.ends_with("/models")) { return base; }
+    return base + "/models";
+}
+
+} // namespace
+
+void apply_echo_guard(std::span<float> probs,
+                      bool             peer_active,
+                      float            mic_rms,
+                      float            peer_rms,
+                      float            boost) noexcept
+{
+    if (!peer_active || boost <= 0.0f) { return; }
+    // Barge-in: if user's microphone is clearly louder than peer playback, let them talk over VRChat audio.
+    if (mic_rms >= peer_rms * 1.45f && mic_rms >= 0.015f) { return; }
+    for (float& p : probs) {
+        p = std::max(0.0f, p - boost);
+    }
+}
+
+std::string build_rolling_asr_prompt(std::string_view base_hint,
+                                     std::string_view recent_text,
+                                     std::size_t      max_recent_chars)
+{
+    const std::string_view base = core::text::trim(base_hint);
+    const std::string      clean_recent = core::text::sanitize_utf8(core::text::trim(recent_text));
+    if (clean_recent.empty() || max_recent_chars == 0) {
+        return std::string{base};
+    }
+
+    // Keep the last `max_recent_chars` UTF-8 codepoints (advancing past any partial leading word if trimmed).
+    const std::size_t total_chars = core::text::utf8_char_count(clean_recent);
+    std::string_view  tail{clean_recent};
+    if (total_chars > max_recent_chars) {
+        const std::size_t skip = total_chars - max_recent_chars;
+        std::size_t       pos  = 0;
+        std::size_t       seen = 0;
+        while (pos < tail.size() && seen < skip) {
+            const auto b = static_cast<unsigned char>(tail[pos]);
+            std::size_t len = 1;
+            if ((b & 0xe0u) == 0xc0u) { len = 2; }
+            else if ((b & 0xf0u) == 0xe0u) { len = 3; }
+            else if ((b & 0xf8u) == 0xf0u) { len = 4; }
+            pos = std::min(tail.size(), pos + len);
+            ++seen;
+        }
+        tail = tail.substr(pos);
+        // For space-delimited scripts, advance past any split leading word.
+        if (const std::size_t sp = tail.find(' '); sp != std::string_view::npos && sp < 20) {
+            tail = core::text::trim(tail.substr(sp + 1));
+        }
+    }
+    if (tail.empty()) { return std::string{base}; }
+    if (base.empty()) { return std::string{tail}; }
+    return std::format("{} {}", base, tail);
+}
+
+AsrEnqueueOutcome enqueue_bounded_asr_job(std::deque<AsrJob>& queue,
+                                          AsrJob              job,
+                                          std::size_t         max_partials,
+                                          std::size_t         max_finals)
+{
+    if (job.is_partial) {
+        if (queue.size() >= max_partials) {
+            return AsrEnqueueOutcome::dropped_partial_busy;
+        }
+        queue.push_back(std::move(job));
+        return AsrEnqueueOutcome::queued;
+    }
+
+    std::erase_if(queue, [](const AsrJob& j) { return j.is_partial; });
+    bool overflow = false;
+    while (queue.size() >= max_finals) {
+        queue.pop_front();
+        overflow = true;
+    }
+    queue.push_back(std::move(job));
+    return overflow ? AsrEnqueueOutcome::dropped_oldest_final : AsrEnqueueOutcome::queued;
+}
+
+Coordinator::Coordinator(core::Settings& settings, core::EnvConfig& env, core::Glossary& glossary, core::ModelManager& models)
+    : settings_{settings}, env_{env}, glossary_{glossary}, models_{models}, sys_{core::probe_system_info()}, router_{models_}
+{
+    snap_.my_language     = settings_.my_language;
+    snap_.target_language = settings_.target_language;
+    core::log::info("SYS", "{} | ProcLoopback={} | {} threads (AVX2={}) | RAM {} MB | GPU: {} ({} MB, Vulkan={}) | Tier: {}",
+                    sys_.os_version, sys_.supports_process_loopback ? "yes" : "no",
+                    sys_.cpu_threads, sys_.has_avx2 ? "yes" : "no",
+                    sys_.ram_total_mb, sys_.gpu_name, sys_.gpu_vram_mb,
+                    sys_.has_vulkan ? "yes" : "no", core::tier_label(sys_.recommended_tier));
+}
+
+Coordinator::~Coordinator()
+{
+    stop();
+}
+
+void Coordinator::push_wake()
+{
+    std::function<void()> cb;
+    {
+        const std::lock_guard lock{state_mu_};
+        cb = wake_ui_;
+    }
+    if (cb) { cb(); }
+}
+
+void Coordinator::start(std::function<void()> wake_ui)
+{
+    {
+        const std::lock_guard lock{state_mu_};
+        wake_ui_ = std::move(wake_ui);
+    }
+
+    stop_req_.store(false, std::memory_order_release);
+    session_.start_new_session(core::paths::sessions_dir(), settings_.save_session_jsonl);
+
+    mic_asr_.thread    = std::jthread{[this] { asr_worker_loop(true); }};
+    peer_asr_.thread   = std::jthread{[this] { asr_worker_loop(false); }};
+    asr_loader_thread_ = std::jthread{[this] { asr_loader_loop(); }};
+    reload_asr_models();
+    apply_audio_and_osc_settings();
+}
+
+void Coordinator::stop()
+{
+    stop_req_.store(true, std::memory_order_release);
+    mic_cap_.stop();
+    peer_cap_.stop();
+    osc_.stop();
+    tts_.stop();
+    mic_asr_.cv.notify_all();
+    peer_asr_.cv.notify_all();
+    reload_cv_.notify_all();
+    if (asr_loader_thread_.joinable()) { asr_loader_thread_.join(); }
+    if (mic_asr_.thread.joinable()) { mic_asr_.thread.join(); }
+    if (peer_asr_.thread.joinable()) { peer_asr_.thread.join(); }
+
+    std::vector<TranslateWorker> remaining_workers;
+    {
+        const std::lock_guard lock{workers_mu_};
+        remaining_workers.swap(translate_workers_);
+    }
+    remaining_workers.clear();
+
+    {
+        const std::lock_guard lock{mic_vad_mu_};
+        if (mic_vad_model_) { mic_vad_model_->unload(); }
+    }
+    {
+        const std::lock_guard lock{peer_vad_mu_};
+        if (peer_vad_model_) { peer_vad_model_->unload(); }
+    }
+    whisper_.unload_model();
+    peer_whisper_.unload_model();
+    qwen_asr_.unload_model();
+    router_.stop_local();
+}
+
+void Coordinator::reload_asr_models()
+{
+    whisper_.abort_partial();
+    peer_whisper_.abort_partial();
+    {
+        const std::lock_guard lock{state_mu_};
+        snap_.my_language     = settings_.my_language;
+        snap_.target_language = settings_.target_language;
+    }
+    {
+        const std::lock_guard lock{reload_mu_};
+        pending_vad_id_      = settings_.active_vad_id;
+        pending_mic_asr_id_  = settings_.active_whisper_id;
+        pending_peer_asr_id_ = settings_.effective_peer_asr_id();
+        pending_mic_lang_      = settings_.my_language;
+        pending_peer_lang_     = settings_.target_language;
+        pending_use_gpu_       = settings_.whisper_use_gpu;
+        pending_gpu_device_    = settings_.whisper_gpu_device;
+        pending_cpu_threads_   = settings_.local_llm_threads;
+        pending_low_priority_  = settings_.low_priority_ai;
+        pending_reserve_cores_ = settings_.reserve_vrchat_cores;
+        reload_pending_        = true;
+    }
+    reload_cv_.notify_one();
+    push_wake();
+}
+
+void Coordinator::asr_loader_loop()
+{
+    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    while (!stop_req_.load(std::memory_order_acquire)) {
+        std::string vad_id;
+        std::string mic_id;
+        std::string peer_id;
+        std::string mic_lang;
+        std::string peer_lang;
+        bool        use_gpu       = true;
+        int         gpu_device    = -1;
+        int         cpu_threads   = 4;
+        bool        low_priority  = true;
+        bool        reserve_cores = true;
+        {
+            std::unique_lock lock{reload_mu_};
+            reload_cv_.wait(lock, [&] { return stop_req_.load(std::memory_order_acquire) || reload_pending_; });
+            if (stop_req_.load(std::memory_order_acquire)) { break; }
+            vad_id          = pending_vad_id_;
+            mic_id          = pending_mic_asr_id_;
+            peer_id         = pending_peer_asr_id_;
+            mic_lang        = pending_mic_lang_;
+            peer_lang       = pending_peer_lang_;
+            use_gpu         = pending_use_gpu_;
+            gpu_device      = pending_gpu_device_;
+            cpu_threads     = pending_cpu_threads_;
+            low_priority    = pending_low_priority_;
+            reserve_cores   = pending_reserve_cores_;
+            reload_pending_ = false;
+        }
+        asr_reload_busy_.store(true, std::memory_order_release);
+        push_wake();
+        reload_asr_models_impl(vad_id, mic_id, peer_id, mic_lang, peer_lang, use_gpu,
+                               gpu_device, cpu_threads, low_priority, reserve_cores);
+        asr_reload_busy_.store(false, std::memory_order_release);
+        push_wake();
+    }
+}
+
+void Coordinator::reload_asr_models_impl(const std::string& vad_id,
+                                         const std::string& mic_asr_id,
+                                         const std::string& peer_asr_id,
+                                         const std::string& mic_lang,
+                                         const std::string& peer_lang,
+                                         bool               use_gpu,
+                                         int                gpu_device,
+                                         int                cpu_threads,
+                                         bool               low_priority,
+                                         bool               reserve_cores)
+{
+    const std::lock_guard exec_lock{asr_reload_exec_mu_};
+    std::string           dll_err;
+    if (!whisper_.ensure_dll_loaded(&dll_err)) {
+        const std::lock_guard lock{state_mu_};
+        snap_.last_error = dll_err;
+        core::log::warn("ASR", "{}", dll_err);
+    }
+
+    // Load Silero VAD models off-lock, then swap under independent per-stream VAD locks and reset segmenters
+    // so new LSTM contexts never inherit stale speech state.
+    const std::string vad_path = models_.path_for_id(vad_id);
+    if (!vad_path.empty() && models_.is_installed(vad_id)) {
+        auto next_mic  = whisper_.create_vad();
+        auto next_peer = whisper_.create_vad();
+        if (next_mic) { (void)next_mic->load(vad_path, 1); }
+        if (next_peer) { (void)next_peer->load(vad_path, 1); }
+        std::unique_ptr<asr::SileroVadInstance> old_mic;
+        std::unique_ptr<asr::SileroVadInstance> old_peer;
+        {
+            const std::lock_guard lock{mic_vad_mu_};
+            old_mic        = std::move(mic_vad_model_);
+            mic_vad_model_ = std::move(next_mic);
+            mic_seg_.reset();
+        }
+        {
+            const std::lock_guard lock{peer_vad_mu_};
+            old_peer        = std::move(peer_vad_model_);
+            peer_vad_model_ = std::move(next_peer);
+            peer_seg_.reset();
+        }
+    } else {
+        core::log::warn("VAD", "Silero VAD model not downloaded yet (using energy fallback until installed)");
+    }
+
+    if (stop_req_.load(std::memory_order_acquire)) { return; }
+
+    const std::string eff_peer_id = peer_asr_id.empty() ? mic_asr_id : peer_asr_id;
+    const bool        mic_qwen    = mic_asr_id.starts_with("qwen3-asr-");
+    const bool        peer_qwen   = eff_peer_id.starts_with("qwen3-asr-");
+    const bool        share_w     = (!mic_qwen && !peer_qwen && mic_asr_id == eff_peer_id);
+
+    mic_uses_qwen_.store(mic_qwen, std::memory_order_release);
+    peer_uses_qwen_.store(peer_qwen, std::memory_order_release);
+    peer_shares_mic_whisper_.store(share_w, std::memory_order_release);
+
+    std::string last_err;
+
+    // 1. Unload any unused engines first so VRAM is freed before loading the new model(s).
+    if (!mic_qwen && !peer_qwen) { qwen_asr_.unload_model(); }
+    if (mic_qwen) { whisper_.unload_model(); }
+    if (peer_qwen || share_w) { peer_whisper_.unload_model(); }
+
+    // 2. Load Qwen3-ASR if either (or both) stream uses it.
+    if (mic_qwen || peer_qwen) {
+        const std::string& qid    = mic_qwen ? mic_asr_id : eff_peer_id;
+        const std::string  qpath  = models_.path_for_id(qid);
+        const std::string  mmpath = models_.extra_path_for_id(qid);
+        if (!qpath.empty() && !mmpath.empty() && models_.is_installed(qid)) {
+            std::string err;
+            if (!qwen_asr_.load_model(models_.llama_server_exe_path(), qpath, mmpath, use_gpu, 18792, &err,
+                                      cpu_threads, gpu_device, low_priority, reserve_cores)) {
+                last_err = err;
+            }
+        } else {
+            qwen_asr_.unload_model();
+            core::log::info("ASR", "Active Qwen3-ASR model ({}) not installed yet - download it in Models tab", qid);
+        }
+    }
+
+    if (stop_req_.load(std::memory_order_acquire)) { return; }
+
+    // 3. Load Mic Whisper engine if Mic uses Whisper.
+    if (!mic_qwen) {
+        const std::string wpath = models_.path_for_id(mic_asr_id);
+        if (!wpath.empty() && models_.is_installed(mic_asr_id)) {
+            std::string err;
+            if (!whisper_.load_model(wpath, use_gpu, &err, mic_lang, gpu_device)) { last_err = err; }
+        } else {
+            whisper_.unload_model();
+            core::log::info("ASR", "Active Mic S2T model ({}) not installed yet - download it in Models tab", mic_asr_id);
+        }
+    }
+
+    if (stop_req_.load(std::memory_order_acquire)) { return; }
+
+    // 4. Load dedicated VRChat Peer Whisper/Kotoba engine if different from Mic.
+    if (!peer_qwen && !share_w) {
+        const std::string ppath = models_.path_for_id(eff_peer_id);
+        if (!ppath.empty() && models_.is_installed(eff_peer_id)) {
+            std::string err;
+            if (!peer_whisper_.load_model(ppath, use_gpu, &err, peer_lang, gpu_device)) { last_err = err; }
+        } else {
+            peer_whisper_.unload_model();
+            core::log::info("ASR", "Active VRChat S2T model ({}) not installed yet - download it in Models tab", eff_peer_id);
+        }
+    }
+
+    whisper_.clear_abort_partial();
+    peer_whisper_.clear_abort_partial();
+
+    {
+        const std::lock_guard lock{state_mu_};
+        snap_.last_error = last_err;
+    }
+}
+
+void Coordinator::reload_env(std::string* status_msg)
+{
+    env_ = core::load_env(env_.env_path);
+    core::log::info("ENV", "Reloaded .env from {} (DashScope={}, OpenCode={})",
+                    env_.env_path,
+                    core::mask_secret(env_.dashscope_api_key),
+                    core::mask_secret(env_.opencode_api_key));
+    if (status_msg) {
+        *status_msg = std::format("Reloaded .env (DashScope: {} · OpenCode: {})",
+                                  core::mask_secret(env_.dashscope_api_key),
+                                  core::mask_secret(env_.opencode_api_key));
+    }
+    push_wake();
+}
+
+void Coordinator::apply_audio_and_osc_settings()
+{
+    {
+        const std::lock_guard lock{state_mu_};
+        snap_.my_language     = settings_.my_language;
+        snap_.target_language = settings_.target_language;
+    }
+    peer_auto_detect_lang_.store(settings_.peer_auto_detect_lang, std::memory_order_release);
+
+    asr::VadParams mic_vp{};
+    mic_vp.threshold           = settings_.vad_threshold;
+    mic_vp.min_speech_ms       = settings_.vad_min_speech_ms;
+    mic_vp.min_silence_ms      = settings_.vad_min_silence_ms;
+    mic_vp.soft_split_ms       = 5500;
+    mic_vp.soft_silence_ms     = 160;
+    mic_vp.max_speech_ms       = settings_.vad_max_speech_ms;
+    mic_vp.pre_roll_ms         = 350;
+    mic_vp.partial_interval_ms = (settings_.perf_profile == 2) ? 450 : 750;
+    mic_vp.emit_partials       = settings_.live_partial_preview;
+
+    asr::VadParams peer_vp = mic_vp;
+    peer_vp.threshold      = settings_.peer_vad_threshold;
+    peer_vp.min_silence_ms = settings_.peer_vad_min_silence_ms;
+
+    const bool  echo_guard_on = settings_.echo_guard_enabled;
+    const float echo_boost    = std::clamp(settings_.echo_guard_boost, 0.0f, 0.6f);
+
+    {
+        const std::lock_guard lock{mic_vad_mu_};
+        mic_ns_.set_level(static_cast<audio::NoiseSuppressionLevel>(
+            std::clamp(settings_.mic_noise_suppression, 0, 3)));
+        mic_seg_.configure(mic_vp, {
+            .evaluate_probs = [this, echo_guard_on, echo_boost](std::span<const float> s, std::vector<float>& probs) {
+                if (mic_vad_model_ && mic_vad_model_->is_loaded()) {
+                    (void)mic_vad_model_->evaluate(s, probs);
+                } else if (echo_guard_on) {
+                    const std::size_t n_wins = s.size() / static_cast<std::size_t>(asr::VadSegmenter::k_window_size);
+                    probs.reserve(n_wins);
+                    for (std::size_t i = 0; i < n_wins; ++i) {
+                        const auto lv = audio::measure_levels(s.subspan(
+                            i * static_cast<std::size_t>(asr::VadSegmenter::k_window_size),
+                            static_cast<std::size_t>(asr::VadSegmenter::k_window_size)));
+                        probs.push_back(std::clamp((lv.rms - 0.008f) * 28.0f, 0.0f, 1.0f));
+                    }
+                }
+                if (echo_guard_on && !probs.empty()) {
+                    const std::int64_t now_ms     = steady_now_ms();
+                    const std::int64_t last_ms    = last_peer_voice_ms_.load(std::memory_order_acquire);
+                    const std::int64_t last_tts   = tts_.last_spoken_ms();
+                    const bool         tts_active = tts_.is_speaking() ||
+                                                    (last_tts > 0 && (now_ms - last_tts) <= 800);
+                    const bool peer_active = peer_speaking_atomic_.load(std::memory_order_acquire) ||
+                                             (last_ms > 0 && (now_ms - last_ms) <= 1000) ||
+                                             tts_active;
+                    const float ref_rms = tts_active
+                        ? std::max(last_peer_rms_.load(std::memory_order_relaxed), 0.08f)
+                        : last_peer_rms_.load(std::memory_order_relaxed);
+                    apply_echo_guard(probs,
+                                     peer_active,
+                                     last_mic_rms_.load(std::memory_order_relaxed),
+                                     ref_rms,
+                                     echo_boost);
+                }
+            },
+            .reset_vad_state = [this] {
+                if (mic_vad_model_) { mic_vad_model_->reset_state(); }
+            },
+            .on_speech_start = [this] {
+                if (settings_.osc_enabled && settings_.osc_typing_indicator) { osc_.set_typing(true); }
+                push_wake();
+            },
+            .on_partial_audio = [this](std::span<const float> s) {
+                enqueue_asr({core::UtteranceDirection::outgoing_ru_to_ja, {s.begin(), s.end()}, true});
+            },
+            .on_utterance_complete = [this](std::vector<float> s) {
+                if (settings_.osc_enabled && settings_.osc_typing_indicator) { osc_.set_typing(true); }
+                enqueue_asr({core::UtteranceDirection::outgoing_ru_to_ja, std::move(s), false});
+            },
+        });
+    }
+    {
+        const std::lock_guard lock{peer_vad_mu_};
+        peer_ns_.set_level(static_cast<audio::NoiseSuppressionLevel>(
+            std::clamp(settings_.peer_noise_suppression, 0, 3)));
+        peer_speaking_atomic_.store(false, std::memory_order_release);
+        peer_seg_.configure(peer_vp, {
+            .evaluate_probs = [this](std::span<const float> s, std::vector<float>& probs) {
+                if (peer_vad_model_ && peer_vad_model_->is_loaded()) { (void)peer_vad_model_->evaluate(s, probs); }
+            },
+            .reset_vad_state = [this] {
+                if (peer_vad_model_) { peer_vad_model_->reset_state(); }
+            },
+            .on_speech_start = [this] {
+                peer_speaking_atomic_.store(true, std::memory_order_release);
+                last_peer_voice_ms_.store(steady_now_ms(), std::memory_order_release);
+                push_wake();
+            },
+            .on_partial_audio = [this](std::span<const float> s) {
+                enqueue_asr({core::UtteranceDirection::incoming_ja_to_ru, {s.begin(), s.end()}, true});
+            },
+            .on_utterance_complete = [this](std::vector<float> s) {
+                last_peer_voice_ms_.store(steady_now_ms(), std::memory_order_release);
+                enqueue_asr({core::UtteranceDirection::incoming_ja_to_ru, std::move(s), false});
+            },
+        });
+    }
+
+    osc_.set_auto_clear_seconds(settings_.osc_auto_clear_sec);
+    osc_.configure(settings_.osc_host, settings_.osc_send_port, settings_.osc_recv_port,
+                   settings_.sync_vrchat_mute,
+                   [this](bool muted) {
+                       if (vrchat_muted_.exchange(muted, std::memory_order_acq_rel) != muted) {
+                           core::log::info("OSC", "VRChat MuteSelf -> {}", muted ? "MUTED" : "UNMUTED");
+                           push_wake();
+                       }
+                   },
+                   settings_.osc_query_enabled);
+
+    {
+        audio::TtsConfig tcfg{};
+        tcfg.provider           = static_cast<audio::TtsProvider>(std::clamp(settings_.tts_provider, 0, 3));
+        tcfg.direction          = static_cast<audio::TtsDirectionMode>(std::clamp(settings_.tts_direction, 0, 2));
+        tcfg.voice              = settings_.tts_voice;
+        tcfg.base_url           = settings_.tts_openai_url;
+        tcfg.voicevox_url       = settings_.tts_voicevox_url;
+        tcfg.model              = settings_.tts_openai_model;
+        tcfg.api_key            = env_.openai_compat_api_key;
+        tcfg.output_device_name = settings_.tts_output_device;
+        tcfg.volume             = settings_.tts_volume;
+        tcfg.speed              = settings_.tts_speed;
+        tts_.configure(std::move(tcfg));
+        if (settings_.tts_provider != 0) {
+            tts_.start();
+        }
+    }
+
+    mic_cap_.stop();
+    if (settings_.mic_enabled) {
+        audio::CaptureConfig mc{};
+        mc.kind      = audio::CaptureKind::microphone;
+        mc.device_id = settings_.mic_device_id;
+        mc.gain      = settings_.mic_gain;
+        mic_cap_.start(mc, [this](std::span<const float> samples, float rms) {
+            bool muted_now = false;
+            if (settings_.sync_vrchat_mute && vrchat_muted_.load(std::memory_order_acquire)) { muted_now = true; }
+            if (settings_.mic_mode == core::MicCaptureMode::push_to_talk && !ptt_down_.load(std::memory_order_acquire)) {
+                muted_now = true;
+            } else if (settings_.mic_mode == core::MicCaptureMode::push_to_mute && ptt_down_.load(std::memory_order_acquire)) {
+                muted_now = true;
+            }
+
+            const std::lock_guard lock{mic_vad_mu_};
+            float eff_rms = muted_now ? 0.0f : rms;
+            if (!muted_now) {
+                mic_ns_.process(samples, mic_ns_buf_);
+                if (!mic_ns_buf_.empty()) {
+                    if (mic_ns_.level() != audio::NoiseSuppressionLevel::off) {
+                        eff_rms = audio::measure_levels(mic_ns_buf_).rms;
+                    }
+                    last_mic_rms_.store(eff_rms, std::memory_order_relaxed);
+                    {
+                        const std::lock_guard slock{state_mu_};
+                        snap_.mic_rms = eff_rms;
+                    }
+                    mic_seg_.push_samples(mic_ns_buf_);
+                }
+            } else {
+                last_mic_rms_.store(0.0f, std::memory_order_relaxed);
+                {
+                    const std::lock_guard slock{state_mu_};
+                    snap_.mic_rms = 0.0f;
+                }
+                if (mic_seg_.has_buffered_audio()) { mic_seg_.flush(); }
+            }
+            push_wake();
+        });
+    } else {
+        last_mic_rms_.store(0.0f, std::memory_order_relaxed);
+        const std::lock_guard lock{state_mu_};
+        snap_.mic_rms = 0.0f;
+    }
+
+    peer_cap_.stop();
+    if (settings_.peer_enabled) {
+        audio::CaptureConfig pc{};
+        pc.kind = (settings_.prefer_vrchat_process_loopback && sys_.supports_process_loopback)
+            ? audio::CaptureKind::vrchat_process_loopback
+            : audio::CaptureKind::device_loopback;
+        pc.device_id                   = settings_.speaker_device_id;
+        pc.target_process_name         = settings_.target_process_name;
+        pc.fallback_to_device_loopback = settings_.allow_speaker_fallback;
+        pc.gain                        = settings_.peer_gain;
+        peer_cap_.start(pc, [this](std::span<const float> samples, float rms) {
+            const std::lock_guard lock{peer_vad_mu_};
+            peer_ns_.process(samples, peer_ns_buf_);
+            const float eff_rms = (peer_ns_.level() != audio::NoiseSuppressionLevel::off && !peer_ns_buf_.empty())
+                ? audio::measure_levels(peer_ns_buf_).rms
+                : rms;
+            last_peer_rms_.store(eff_rms, std::memory_order_relaxed);
+            {
+                const std::lock_guard slock{state_mu_};
+                snap_.peer_rms = eff_rms;
+            }
+            if (!peer_ns_buf_.empty()) {
+                peer_seg_.push_samples(peer_ns_buf_);
+            }
+            const bool speaking = peer_seg_.is_speaking();
+            peer_speaking_atomic_.store(speaking, std::memory_order_release);
+            if (speaking) {
+                last_peer_voice_ms_.store(steady_now_ms(), std::memory_order_release);
+            }
+            push_wake();
+        });
+    } else {
+        last_peer_rms_.store(0.0f, std::memory_order_relaxed);
+        peer_speaking_atomic_.store(false, std::memory_order_release);
+        const std::lock_guard lock{state_mu_};
+        snap_.peer_rms = 0.0f;
+    }
+}
+
+void Coordinator::poll_global_hotkeys()
+{
+    const bool down = chord_held_global(settings_.ptt_chord);
+    if (ptt_down_.exchange(down, std::memory_order_acq_rel) != down) {
+        push_wake();
+    }
+
+    // Periodic lightweight housekeeping (every 4s): detect VRChat running, check idle VRAM auto-unload,
+    // and refresh live RAM/VRAM telemetry without ever blocking the UI thread.
+    const std::int64_t now_ms  = steady_now_ms();
+    std::int64_t       prev_ms = last_housekeeping_ms_.load(std::memory_order_acquire);
+    if (now_ms - prev_ms >= 4000 && last_housekeeping_ms_.compare_exchange_strong(prev_ms, now_ms)) {
+        const bool vrc_up = peer_cap_.using_process_loopback() ||
+                            (audio::find_process_id_by_name(settings_.target_process_name) != 0);
+        vrchat_running_.store(vrc_up, std::memory_order_release);
+
+        if (settings_.local_llm_idle_unload_min > 0 && router_.local_running()) {
+            (void)router_.unload_local_if_idle(settings_.local_llm_idle_unload_min);
+        }
+
+        const auto mem = core::probe_live_memory(settings_.whisper_gpu_device);
+        {
+            const std::lock_guard lock{state_mu_};
+            cached_mem_ = mem;
+        }
+    }
+}
+
+void Coordinator::enqueue_asr(AsrJob job)
+{
+    // Skip speculative live partials while VRChat is running if enabled (saves ~80% of Whisper GPU/CPU spikes).
+    if (job.is_partial && settings_.pause_partials_in_vrchat && vrchat_running_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool is_mic = (job.dir == core::UtteranceDirection::outgoing);
+    const bool use_q  = is_mic ? mic_uses_qwen_.load(std::memory_order_acquire)
+                               : peer_uses_qwen_.load(std::memory_order_acquire);
+    if (use_q) {
+        if (!qwen_asr_.is_model_loaded()) { return; }
+        // Qwen3-ASR runs over HTTP to llama-server; skip speculative 550ms partials to keep finals snappy.
+        if (job.is_partial) { return; }
+    } else if (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire)) {
+        if (!whisper_.is_model_loaded()) { return; }
+    } else {
+        if (!peer_whisper_.is_model_loaded()) { return; }
+    }
+
+    AsrStreamWorker& worker = is_mic ? mic_asr_ : peer_asr_;
+    AsrEnqueueOutcome outcome{};
+    {
+        const std::lock_guard lock{worker.mu};
+        if (!job.is_partial && !use_q) {
+            if (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire)) {
+                whisper_.abort_partial();
+            } else {
+                peer_whisper_.abort_partial();
+            }
+        }
+        outcome = enqueue_bounded_asr_job(worker.queue, std::move(job));
+    }
+    if (outcome == AsrEnqueueOutcome::dropped_partial_busy) {
+        return;
+    }
+    if (outcome == AsrEnqueueOutcome::dropped_oldest_final) {
+        core::log::warn("ASR", "{} ASR queue saturated; dropped oldest stale utterance", is_mic ? "Mic" : "VRChat");
+    }
+    worker.cv.notify_one();
+}
+
+void Coordinator::spawn_translate_worker(std::function<void()> fn)
+{
+    std::vector<TranslateWorker> finished;
+    {
+        const std::lock_guard wlock{workers_mu_};
+        for (auto it = translate_workers_.begin(); it != translate_workers_.end();) {
+            if (it->done->load(std::memory_order_acquire)) {
+                finished.push_back(std::move(*it));
+                it = translate_workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+        translate_workers_.push_back(TranslateWorker{
+            .done   = done_flag,
+            .thread = std::jthread{[fn = std::move(fn), done_flag]() mutable {
+                fn();
+                done_flag->store(true, std::memory_order_release);
+            }},
+        });
+    }
+    // Completed threads join instantaneously outside `workers_mu_`, never blocking ASR or UI threads.
+}
+
+void Coordinator::asr_worker_loop(bool is_mic)
+{
+    AsrStreamWorker& worker               = is_mic ? mic_asr_ : peer_asr_;
+    int              consecutive_failures = 0;
+    bool             applied_low_prio     = false;
+    bool             applied_affinity     = false;
+    std::string      rolling_asr_text;
+    std::string      rolling_asr_lang;
+    std::int64_t     rolling_asr_ms       = 0;
+
+    auto sync_thread_tuning = [&] {
+        const bool want_low = settings_.low_priority_ai;
+        if (want_low != applied_low_prio) {
+            ::SetThreadPriority(::GetCurrentThread(), want_low ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+            applied_low_prio = want_low;
+        }
+        const bool want_aff = settings_.reserve_vrchat_cores;
+        if (want_aff != applied_affinity) {
+            const unsigned cpus = std::max(1u, std::thread::hardware_concurrency());
+            const std::uint64_t full = (cpus >= 64u) ? ~std::uint64_t{0} : ((std::uint64_t{1} << cpus) - 1u);
+            const std::uint64_t mask = want_aff ? core::compute_vrc_safe_affinity_mask(cpus) : full;
+            if (mask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(mask));
+            }
+            applied_affinity = want_aff;
+        }
+    };
+    sync_thread_tuning();
+
+    while (!stop_req_.load(std::memory_order_acquire)) {
+        AsrJob job;
+        {
+            std::unique_lock lock{worker.mu};
+            worker.cv.wait(lock, [&] { return stop_req_.load(std::memory_order_acquire) || !worker.queue.empty(); });
+            if (stop_req_.load(std::memory_order_acquire)) { break; }
+            job = std::move(worker.queue.front());
+            worker.queue.pop_front();
+        }
+        sync_thread_tuning();
+
+        std::string my_lang_code;
+        std::string lang_code;
+        {
+            const std::lock_guard lock{state_mu_};
+            my_lang_code = snap_.my_language;
+            lang_code    = is_mic ? snap_.my_language : snap_.target_language;
+        }
+        const bool auto_detect_peer = !is_mic && peer_auto_detect_lang_.load(std::memory_order_acquire);
+        const auto&          lang_obj = core::find_language(lang_code);
+        const core::Glossary g_snap   = glossary_.snapshot();
+        std::string          hint;
+        if (!auto_detect_peer) {
+            hint = translate::build_asr_hint(lang_obj.code, g_snap);
+            if (settings_.asr_rolling_context &&
+                !rolling_asr_text.empty() &&
+                rolling_asr_lang == lang_obj.code &&
+                (steady_now_ms() - rolling_asr_ms) <= 15000) {
+                hint = build_rolling_asr_prompt(hint, rolling_asr_text, 120);
+            }
+        }
+
+        asr::TranscribeRequest req{};
+        req.samples_16k       = job.samples_16k;
+        req.language          = auto_detect_peer ? std::string{"auto"} : std::string{lang_obj.code};
+        req.initial_prompt    = hint;
+        req.threads           = settings_.whisper_threads;
+        req.is_partial        = job.is_partial;
+        req.dynamic_audio_ctx = settings_.whisper_dynamic_ctx;
+        req.beam_size         = job.is_partial ? 1 : std::clamp(settings_.whisper_beam_size, 1, 3);
+
+        asr::TranscribeResult res;
+        const bool            use_q = is_mic ? mic_uses_qwen_.load(std::memory_order_acquire)
+                                             : peer_uses_qwen_.load(std::memory_order_acquire);
+        asr::WhisperEngine*   w_eng = nullptr;
+        if (use_q) {
+            res = qwen_asr_.transcribe(req);
+        } else {
+            w_eng = (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire))
+                ? &whisper_
+                : &peer_whisper_;
+            res   = w_eng->transcribe(is_mic ? 0 : 1, req);
+        }
+
+        if (res.aborted) { continue; }
+        if (!res.ok) {
+            if (!job.is_partial) {
+                ++consecutive_failures;
+                core::log::warn("ASR", "{} decode failed ({}): {}",
+                                is_mic ? "Mic" : "VRChat", consecutive_failures, res.error);
+                {
+                    const std::lock_guard lock{state_mu_};
+                    if (is_mic) { snap_.live_mic_partial.clear(); }
+                    else { snap_.live_peer_partial.clear(); }
+                    if (consecutive_failures >= 2) {
+                        snap_.last_error = res.error;
+                    }
+                }
+                if (w_eng != nullptr && consecutive_failures >= 3 && w_eng->using_gpu()) {
+                    std::string ferr;
+                    if (w_eng->fallback_to_cpu_if_gpu(&ferr, lang_obj.code)) {
+                        consecutive_failures = 0;
+                    } else if (!ferr.empty()) {
+                        core::log::error("ASR", "{} CPU fallback failed: {}", is_mic ? "Mic" : "VRChat", ferr);
+                    }
+                }
+                push_wake();
+            }
+            continue;
+        }
+        consecutive_failures = 0;
+
+        const auto filtered = asr::filter_asr_output(
+            res.text, res.avg_no_speech_prob, g_snap.blocked_hallucinations, res.avg_logprob);
+        if (!filtered.keep) {
+            if (!job.is_partial) {
+                core::log::debug("ASR", "Dropped [{}]: \"{}\" ({})",
+                                 lang_obj.short_code, res.text, filtered.reject_reason);
+                if (is_mic && settings_.osc_enabled && settings_.osc_typing_indicator) {
+                    osc_.set_typing(false);
+                }
+                const std::lock_guard lock{state_mu_};
+                if (is_mic) { snap_.live_mic_partial.clear(); }
+                else { snap_.live_peer_partial.clear(); }
+                ++snap_.telemetry.hallucinations_dropped;
+            }
+            continue;
+        }
+
+        const std::string eff_lang_code = (auto_detect_peer && !res.detected_language.empty())
+            ? res.detected_language
+            : std::string{lang_obj.code};
+        const auto&       eff_lang_obj  = core::find_language(eff_lang_code);
+        const std::string cleaned       = core::normalize_asr_text(filtered.cleaned_text, eff_lang_code, g_snap);
+
+        if (job.is_partial) {
+            {
+                const std::lock_guard lock{state_mu_};
+                if (is_mic) { snap_.live_mic_partial = cleaned; }
+                else { snap_.live_peer_partial = cleaned; }
+            }
+            push_wake();
+            continue;
+        }
+
+        {
+            const std::lock_guard lock{state_mu_};
+            if (is_mic) {
+                snap_.live_mic_partial.clear();
+                ++snap_.telemetry.mic_utterances;
+            } else {
+                snap_.live_peer_partial.clear();
+                ++snap_.telemetry.peer_utterances;
+            }
+            snap_.telemetry.last_asr_ms = res.elapsed_ms;
+            push_metric_ring(snap_.telemetry.asr_history, static_cast<float>(res.elapsed_ms));
+            snap_.last_error.clear();
+        }
+
+        core::log::info("ASR", "{} {}{} ({:.0f} ms): {}",
+                        is_mic ? "Mic" : "VRChat",
+                        eff_lang_obj.short_code,
+                        (auto_detect_peer && !res.detected_language.empty()) ? " [auto]" : "",
+                        res.elapsed_ms,
+                        cleaned);
+
+        // Update rolling conversational ASR prompt memory (only with clean finalized text of >= 3 chars).
+        if (core::text::utf8_char_count(cleaned) >= 3) {
+            if (rolling_asr_lang != eff_lang_code || (steady_now_ms() - rolling_asr_ms) > 15000) {
+                rolling_asr_text = cleaned;
+            } else {
+                if (!rolling_asr_text.empty()) { rolling_asr_text.push_back(' '); }
+                rolling_asr_text += cleaned;
+                if (core::text::utf8_char_count(rolling_asr_text) > 160) {
+                    rolling_asr_text = build_rolling_asr_prompt("", rolling_asr_text, 120);
+                }
+            }
+            rolling_asr_lang = eff_lang_code;
+            rolling_asr_ms   = steady_now_ms();
+        }
+
+        if (is_mic && settings_.voice_typing_mode) {
+            {
+                const std::lock_guard lock{state_mu_};
+                if (!voice_draft_.empty()) { voice_draft_.push_back(' '); }
+                voice_draft_ += cleaned;
+            }
+            if (settings_.osc_enabled && settings_.osc_typing_indicator) { osc_.set_typing(false); }
+            push_wake();
+            continue;
+        }
+
+        // Auto-detect incoming speech already in user's own language: display directly and skip translation.
+        if (auto_detect_peer && !res.detected_language.empty() && res.detected_language == my_lang_code) {
+            const std::int64_t wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::system_clock::now().time_since_epoch())
+                                             .count();
+            const auto& my_lang = core::find_language(my_lang_code);
+            core::UtteranceRecord rec{};
+            {
+                const std::lock_guard lock{state_mu_};
+                rec.id              = next_id_++;
+                rec.wall_ms         = wall_ms;
+                rec.dir             = job.dir;
+                rec.source_text     = cleaned;
+                rec.translated_text = cleaned;
+                rec.engine_name     = std::format("Detected {} (skipped)", my_lang.short_code);
+                rec.asr_ms          = res.elapsed_ms;
+                rec.translate_ms    = 0.0;
+                rec.src_lang        = my_lang_code;
+                rec.dst_lang        = my_lang_code;
+                snap_.items.push_back(rec);
+                if (snap_.items.size() > 300) { snap_.items.erase(snap_.items.begin()); }
+            }
+            session_.append(rec);
+            push_wake();
+            continue;
+        }
+
+        std::string src_override = (auto_detect_peer && !res.detected_language.empty())
+            ? res.detected_language
+            : std::string{};
+        spawn_translate_worker([this, dir = job.dir, txt = std::move(cleaned), ms = res.elapsed_ms,
+                                src_ovr = std::move(src_override)]() mutable {
+            translate_and_dispatch(dir, std::move(txt), ms,
+                                   dir == core::UtteranceDirection::outgoing_ru_to_ja,
+                                   std::move(src_ovr));
+        });
+    }
+}
+
+void Coordinator::translate_and_dispatch(core::UtteranceDirection dir,
+                                         std::string              source_text,
+                                         double                   asr_ms,
+                                         bool                     send_to_osc,
+                                         std::string              source_lang_override)
+{
+    source_text = core::text::sanitize_utf8(source_text);
+    std::uint64_t                    rec_id = 0;
+    std::vector<translate::ContextTurn> ctx_turns;
+    const std::int64_t wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+
+    {
+        const std::lock_guard lock{state_mu_};
+        rec_id = next_id_++;
+
+        const int want = settings_.context_turns;
+        if (want > 0 && !snap_.items.empty()) {
+            const std::size_t start = snap_.items.size() > static_cast<std::size_t>(want)
+                ? snap_.items.size() - static_cast<std::size_t>(want)
+                : 0;
+            for (std::size_t i = start; i < snap_.items.size(); ++i) {
+                const auto& it = snap_.items[i];
+                // Never feed failed "[Error: ...]" strings, placeholders, 1-2 char interjections,
+                // or exact-duplicate previous sends of the same phrase (which would echo an earlier tone/setting).
+                if (!it.translated_text.empty() &&
+                    it.translated_text != "..." &&
+                    !it.translated_text.starts_with("[Error:") &&
+                    !it.source_text.empty() &&
+                    it.source_text != source_text &&
+                    core::text::utf8_char_count(it.source_text) >= 3) {
+                    ctx_turns.push_back({it.dir, core::text::sanitize_utf8(it.source_text),
+                                         core::text::sanitize_utf8(it.translated_text)});
+                }
+            }
+        }
+
+        const bool outgoing = (dir == core::UtteranceDirection::outgoing);
+        core::UtteranceRecord pending{};
+        pending.id              = rec_id;
+        pending.wall_ms         = wall_ms;
+        pending.dir             = dir;
+        pending.source_text     = source_text;
+        pending.translated_text = "...";
+        pending.engine_name     = "Translating...";
+        pending.asr_ms          = asr_ms;
+        pending.src_lang        = outgoing
+            ? settings_.my_language
+            : (source_lang_override.empty() ? settings_.target_language : source_lang_override);
+        pending.dst_lang        = outgoing ? settings_.target_language : settings_.my_language;
+        snap_.items.push_back(std::move(pending));
+        if (snap_.items.size() > 300) { snap_.items.erase(snap_.items.begin()); }
+    }
+    push_wake();
+
+    const core::Glossary          g_snap = glossary_.snapshot();
+    translate::TranslationRequest treq{dir, source_text, std::move(ctx_turns), std::move(source_lang_override)};
+    const auto                    tres = router_.translate(
+        treq, settings_, env_, g_snap,
+        [&](std::string_view partial) {
+            const auto        parsed  = translate::parse_translation_output(partial);
+            const std::string display = !parsed.translation.empty() ? parsed.translation : std::string{partial};
+            {
+                const std::lock_guard lock{state_mu_};
+                for (auto& it : snap_.items) {
+                    if (it.id == rec_id) {
+                        it.translated_text = display;
+                        break;
+                    }
+                }
+            }
+            push_wake();
+        },
+        &stop_req_);
+
+    bool osc_dispatched = false;
+    const bool valid_osc_text = tres.ok &&
+                                !core::text::trim(tres.translation).empty() &&
+                                !tres.translation.starts_with("[Error:");
+    if (valid_osc_text && send_to_osc && settings_.osc_enabled) {
+        const std::string payload = osc::format_chatbox_payload(tres.translation, source_text, settings_.chatbox_format);
+        osc_.send_chatbox(payload, settings_.osc_play_sfx);
+        osc_dispatched = true;
+    } else if (send_to_osc && settings_.osc_enabled && settings_.osc_typing_indicator) {
+        osc_.set_typing(false);
+    }
+
+    core::UtteranceRecord finalized{};
+    {
+        const std::lock_guard lock{state_mu_};
+        for (auto& it : snap_.items) {
+            if (it.id == rec_id) {
+                it.translated_text  = tres.ok ? tres.translation : ("[Error: " + tres.error + "]");
+                it.reading_or_check = tres.reading_or_check;
+                it.engine_name      = tres.engine_used;
+                it.translate_ms     = tres.elapsed_ms;
+                it.osc_sent         = osc_dispatched;
+                finalized           = it;
+                break;
+            }
+        }
+        if (tres.ok) {
+            ++snap_.telemetry.translations_ok;
+            snap_.telemetry.last_llm_ms   = tres.elapsed_ms;
+            snap_.telemetry.last_total_ms = asr_ms + tres.elapsed_ms;
+            push_metric_ring(snap_.telemetry.llm_history, static_cast<float>(tres.elapsed_ms));
+            push_metric_ring(snap_.telemetry.total_history, static_cast<float>(asr_ms + tres.elapsed_ms));
+            snap_.last_error.clear();
+        } else {
+            ++snap_.telemetry.translations_failed;
+            snap_.last_error = tres.error;
+        }
+        snap_.telemetry.cache_hits = router_.cache_hits();
+        snap_.telemetry.cache_size = router_.cache_size();
+    }
+
+    if (tres.ok) {
+        core::log::info("LLM", "[{}] {:.0f} ms -> {}", tres.engine_used, tres.elapsed_ms, tres.translation);
+        session_.append(finalized);
+        if (settings_.tts_provider != 0 && valid_osc_text) {
+            const bool outgoing = (dir == core::UtteranceDirection::outgoing);
+            const bool want_tts = (settings_.tts_direction == 2) ||
+                                  (!outgoing && settings_.tts_direction == 0) ||
+                                  (outgoing && settings_.tts_direction == 1);
+            if (want_tts) {
+                tts_.speak(tres.translation, outgoing ? settings_.target_language : settings_.my_language);
+            }
+        }
+    } else {
+        core::log::error("LLM", "Translation failed ({}): {}", tres.engine_used, tres.error);
+    }
+    push_wake();
+}
+
+void Coordinator::dispatch_raw_target_to_osc(std::string text)
+{
+    const std::int64_t wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+    bool sent = false;
+    if (settings_.osc_enabled) {
+        osc_.send_chatbox(text, settings_.osc_play_sfx);
+        sent = true;
+    }
+    const auto& tgt_lang = core::find_language(settings_.target_language);
+    core::UtteranceRecord rec{};
+    {
+        const std::lock_guard lock{state_mu_};
+        rec.id              = next_id_++;
+        rec.wall_ms         = wall_ms;
+        rec.dir             = core::UtteranceDirection::outgoing;
+        rec.source_text     = text;
+        rec.translated_text = text;
+        rec.engine_name     = std::format("Direct {}", tgt_lang.short_code);
+        rec.osc_sent        = sent;
+        rec.src_lang        = settings_.my_language;
+        rec.dst_lang        = settings_.target_language;
+        snap_.items.push_back(rec);
+    }
+    session_.append(rec);
+    push_wake();
+}
+
+void Coordinator::submit_manual_text(std::string text, bool send_raw_if_target)
+{
+    const std::string trimmed{core::text::trim(text)};
+    if (trimmed.empty()) { return; }
+
+    if (send_raw_if_target &&
+        is_already_target_language(trimmed, settings_.my_language, settings_.target_language)) {
+        dispatch_raw_target_to_osc(trimmed);
+        return;
+    }
+
+    const std::string normalized = core::normalize_asr_text(trimmed, settings_.my_language, glossary_.snapshot());
+    spawn_translate_worker([this, normalized] {
+        translate_and_dispatch(core::UtteranceDirection::outgoing, normalized, 0.0, true);
+    });
+}
+
+void Coordinator::resend_to_osc(std::uint64_t item_id)
+{
+    std::string ja, ru;
+    {
+        const std::lock_guard lock{state_mu_};
+        for (const auto& it : snap_.items) {
+            if (it.id == item_id) {
+                ja = it.translated_text;
+                ru = it.source_text;
+                break;
+            }
+        }
+    }
+    if (!ja.empty() && settings_.osc_enabled) {
+        osc_.send_chatbox(osc::format_chatbox_payload(ja, ru, settings_.chatbox_format), settings_.osc_play_sfx);
+        core::log::info("OSC", "Resent item #{} to chatbox", item_id);
+    }
+}
+
+void Coordinator::clear_chatbox()
+{
+    osc_.clear_chatbox();
+    core::log::info("OSC", "Cleared VRChat chatbox");
+}
+
+void Coordinator::send_osc_ping()
+{
+    if (!settings_.osc_enabled) {
+        core::log::warn("OSC", "OSC is currently disabled");
+        return;
+    }
+    const auto& my_l  = core::find_language(settings_.my_language);
+    const auto& tgt_l = core::find_language(settings_.target_language);
+    osc_.send_chatbox(std::format("VRC-RTT · OSC Test ({} -> {})", my_l.short_code, tgt_l.short_code),
+                      settings_.osc_play_sfx);
+    core::log::info("OSC", "Sent test ping to {}:{}", settings_.osc_host, settings_.osc_send_port);
+}
+
+void Coordinator::run_synthetic_test(core::UtteranceDirection dir, std::string sample_text)
+{
+    spawn_translate_worker([this, dir, txt = std::move(sample_text)] {
+        translate_and_dispatch(dir, txt, 0.0, false);
+    });
+}
+
+void Coordinator::test_provider_async(core::TranslatorProvider provider, std::string sample_text)
+{
+    const std::string trimmed{core::text::trim(sample_text)};
+    const std::string src = trimmed.empty()
+        ? std::string{core::find_language(settings_.my_language).sample_phrase}
+        : trimmed;
+    {
+        const std::lock_guard lock{state_mu_};
+        provider_test_             = ProviderTestReport{};
+        provider_test_.has_result  = true;
+        provider_test_.running     = true;
+        provider_test_.provider    = provider;
+        provider_test_.source_text = src;
+        provider_test_.engine_name = core::provider_display_name(provider);
+    }
+    push_wake();
+
+    spawn_translate_worker([this, provider, src] {
+        const core::Glossary          g_snap = glossary_.snapshot();
+        translate::TranslationRequest treq{core::UtteranceDirection::outgoing, src, {}, {}};
+        const auto                    tres = router_.translate_with_provider(
+            provider, treq, settings_, env_, g_snap, {}, &stop_req_);
+        {
+            const std::lock_guard lock{state_mu_};
+            provider_test_.running          = false;
+            provider_test_.has_result       = true;
+            provider_test_.ok               = tres.ok;
+            provider_test_.provider         = provider;
+            provider_test_.source_text      = src;
+            provider_test_.translated_text  = tres.translation;
+            provider_test_.reading_or_check = tres.reading_or_check;
+            provider_test_.engine_name      = tres.engine_used.empty()
+                ? std::string{core::provider_display_name(provider)}
+                : tres.engine_used;
+            provider_test_.elapsed_ms       = tres.elapsed_ms;
+            provider_test_.error            = tres.error;
+        }
+        if (tres.ok) {
+            core::log::info("LLM", "Provider test [{}] ({:.0f} ms): {}",
+                            tres.engine_used, tres.elapsed_ms, tres.translation);
+        } else {
+            core::log::warn("LLM", "Provider test [{}] failed: {}", tres.engine_used, tres.error);
+        }
+        push_wake();
+    });
+}
+
+ProviderTestReport Coordinator::provider_test_snapshot() const
+{
+    const std::lock_guard lock{state_mu_};
+    return provider_test_;
+}
+
+void Coordinator::fetch_opencode_models_async()
+{
+    const std::string base_url = env_.opencode_base_url;
+    const std::string api_key  = env_.opencode_api_key;
+    {
+        const std::lock_guard lock{state_mu_};
+        if (opencode_models_.loading) { return; }
+        opencode_models_.loading = true;
+        opencode_models_.error.clear();
+        opencode_models_.status = "Fetching /models...";
+    }
+    push_wake();
+
+    spawn_translate_worker([this, base_url, api_key] {
+        const std::string url = build_models_endpoint(base_url);
+        std::vector<std::pair<std::string, std::string>> headers{{"Accept", "application/json"}};
+        if (!api_key.empty()) {
+            headers.emplace_back("Authorization", "Bearer " + api_key);
+        }
+        const auto resp = core::http_get_headers(url, headers, "VRC-RTT/0.1", 8000);
+        OpenCodeModelsState next{};
+        next.loading = false;
+        if (!resp.ok()) {
+            next.error = resp.error.empty()
+                ? std::format("HTTP {} from /models", resp.status_code)
+                : resp.error;
+            core::log::warn("LLM", "OpenCode /models fetch failed ({}): {}", url, next.error);
+        } else {
+            next.models = translate::parse_openai_models_list(resp.body);
+            if (next.models.empty()) {
+                next.error = "No models returned by endpoint";
+                core::log::warn("LLM", "OpenCode /models returned 0 models from {}", url);
+            } else {
+                next.status = std::format("Loaded {} models", next.models.size());
+                core::log::info("LLM", "OpenCode /models loaded {} models from {}", next.models.size(), url);
+            }
+        }
+        {
+            const std::lock_guard lock{state_mu_};
+            if (!next.models.empty()) {
+                opencode_models_.models = std::move(next.models);
+            }
+            opencode_models_.loading = false;
+            opencode_models_.status  = std::move(next.status);
+            opencode_models_.error   = std::move(next.error);
+        }
+        push_wake();
+    });
+}
+
+OpenCodeModelsState Coordinator::opencode_models_snapshot() const
+{
+    const std::lock_guard lock{state_mu_};
+    return opencode_models_;
+}
+
+void Coordinator::fetch_custom_models_async()
+{
+    const std::string base_url = env_.openai_compat_base_url;
+    const std::string api_key  = env_.openai_compat_api_key;
+    if (core::text::trim(base_url).empty()) {
+        const std::lock_guard lock{state_mu_};
+        custom_models_.loading = false;
+        custom_models_.error   = "Enter a Custom Base URL first";
+        push_wake();
+        return;
+    }
+    {
+        const std::lock_guard lock{state_mu_};
+        if (custom_models_.loading) { return; }
+        custom_models_.loading = true;
+        custom_models_.error.clear();
+        custom_models_.status = "Fetching /models...";
+    }
+    push_wake();
+
+    spawn_translate_worker([this, base_url, api_key] {
+        const std::string url = build_models_endpoint(base_url);
+        std::vector<std::pair<std::string, std::string>> headers{{"Accept", "application/json"}};
+        if (!api_key.empty()) {
+            headers.emplace_back("Authorization", "Bearer " + api_key);
+        }
+        const auto resp = core::http_get_headers(url, headers, "VRC-RTT/0.1", 8000);
+        OpenCodeModelsState next{};
+        next.loading = false;
+        if (!resp.ok()) {
+            next.error = resp.error.empty()
+                ? std::format("HTTP {} from /models", resp.status_code)
+                : resp.error;
+            core::log::warn("LLM", "Custom /models fetch failed ({}): {}", url, next.error);
+        } else {
+            next.models = translate::parse_openai_models_list(resp.body);
+            if (next.models.empty()) {
+                next.error = "No models returned by endpoint";
+                core::log::warn("LLM", "Custom /models returned 0 models from {}", url);
+            } else {
+                next.status = std::format("Loaded {} models", next.models.size());
+                core::log::info("LLM", "Custom /models loaded {} models from {}", next.models.size(), url);
+            }
+        }
+        {
+            const std::lock_guard lock{state_mu_};
+            if (!next.models.empty()) {
+                custom_models_.models = std::move(next.models);
+            }
+            custom_models_.loading = false;
+            custom_models_.status  = std::move(next.status);
+            custom_models_.error   = std::move(next.error);
+        }
+        push_wake();
+    });
+}
+
+OpenCodeModelsState Coordinator::custom_models_snapshot() const
+{
+    const std::lock_guard lock{state_mu_};
+    return custom_models_;
+}
+
+void Coordinator::test_tts(std::string sample_text, std::string lang_code)
+{
+    if (settings_.tts_provider == 0) { return; }
+    audio::TtsConfig tcfg{};
+    tcfg.provider           = static_cast<audio::TtsProvider>(std::clamp(settings_.tts_provider, 0, 3));
+    tcfg.direction          = static_cast<audio::TtsDirectionMode>(std::clamp(settings_.tts_direction, 0, 2));
+    tcfg.voice              = settings_.tts_voice;
+    tcfg.base_url           = settings_.tts_openai_url;
+    tcfg.voicevox_url       = settings_.tts_voicevox_url;
+    tcfg.model              = settings_.tts_openai_model;
+    tcfg.api_key            = env_.openai_compat_api_key;
+    tcfg.output_device_name = settings_.tts_output_device;
+    tcfg.volume             = settings_.tts_volume;
+    tcfg.speed              = settings_.tts_speed;
+    tts_.configure(std::move(tcfg));
+    tts_.start();
+    tts_.speak(std::move(sample_text), std::move(lang_code));
+}
+
+void Coordinator::stop_tts()
+{
+    tts_.cancel_all();
+}
+
+void Coordinator::clear_translation_cache()
+{
+    router_.clear_cache();
+    {
+        const std::lock_guard lock{state_mu_};
+        snap_.telemetry.cache_size = 0;
+        snap_.telemetry.cache_hits = router_.cache_hits();
+    }
+    core::log::info("LLM", "Cleared short-phrase translation cache");
+    push_wake();
+}
+
+std::string Coordinator::take_voice_draft()
+{
+    const std::lock_guard lock{state_mu_};
+    std::string           out = std::move(voice_draft_);
+    voice_draft_.clear();
+    return out;
+}
+
+void Coordinator::clear_history()
+{
+    {
+        const std::lock_guard lock{state_mu_};
+        snap_.items.clear();
+        snap_.live_mic_partial.clear();
+        snap_.live_peer_partial.clear();
+    }
+    push_wake();
+}
+
+bool Coordinator::delete_model_safely(std::string_view id, std::string* err_out)
+{
+    const std::lock_guard exec_lock{asr_reload_exec_mu_};
+    const std::string     target = models_.path_for_id(id);
+    if (!target.empty() && whisper_.loaded_model_path() == target) {
+        whisper_.unload_model();
+    }
+    if (!target.empty() && peer_whisper_.loaded_model_path() == target) {
+        peer_whisper_.unload_model();
+    }
+    if (!target.empty() && qwen_asr_.loaded_model_path() == target) {
+        qwen_asr_.unload_model();
+    }
+    if (id == settings_.active_vad_id) {
+        {
+            const std::lock_guard lock{mic_vad_mu_};
+            if (mic_vad_model_) { mic_vad_model_->unload(); }
+        }
+        {
+            const std::lock_guard lock{peer_vad_mu_};
+            if (peer_vad_model_) { peer_vad_model_->unload(); }
+        }
+    }
+    if (!target.empty() && router_.local_loaded_path() == target) {
+        router_.stop_local();
+    }
+    if (id.starts_with("llama-runtime")) {
+        router_.stop_local();
+        qwen_asr_.unload_model();
+    }
+    const bool ok = models_.delete_installed(id, err_out);
+    push_wake();
+    return ok;
+}
+
+PipelineSnapshot Coordinator::snapshot() const
+{
+    PipelineSnapshot s;
+    {
+        const std::lock_guard lock{state_mu_};
+        s          = snap_;
+        s.live_mem = cached_mem_;
+    }
+    s.vrchat_running        = vrchat_running_.load(std::memory_order_acquire);
+    s.telemetry.cache_hits  = router_.cache_hits();
+    s.telemetry.cache_size  = router_.cache_size();
+    s.mic_running           = mic_cap_.running();
+    s.peer_running          = peer_cap_.running();
+    s.peer_process_loopback = peer_cap_.using_process_loopback();
+    s.vrchat_muted          = vrchat_muted_.load(std::memory_order_acquire);
+    const bool mic_q        = mic_uses_qwen_.load(std::memory_order_acquire);
+    const bool peer_q       = peer_uses_qwen_.load(std::memory_order_acquire);
+    const bool share_w      = peer_shares_mic_whisper_.load(std::memory_order_acquire);
+    s.mic_asr_loaded        = mic_q ? qwen_asr_.is_model_loaded() : whisper_.is_model_loaded();
+    s.peer_asr_loaded       = peer_q ? qwen_asr_.is_model_loaded()
+                                     : (share_w ? whisper_.is_model_loaded() : peer_whisper_.is_model_loaded());
+    s.whisper_loaded        = s.mic_asr_loaded || s.peer_asr_loaded;
+    s.whisper_loading       = whisper_.is_loading() || peer_whisper_.is_loading() || qwen_asr_.is_loading() ||
+                              asr_reload_busy_.load(std::memory_order_acquire);
+    s.local_llm_running     = const_cast<translate::TranslationRouter&>(router_).local_running();
+    s.osc_recv_bound        = osc_.receiver_bound();
+    s.osc_active_send_port  = osc_.active_send_port();
+    s.osc_active_recv_port  = osc_.active_recv_port();
+    s.osc_query_summary     = osc_.osc_query_status().summary;
+    s.tts_speaking          = tts_.is_speaking();
+    s.tts_error             = tts_.last_error();
+    s.active_downloads      = models_.active_downloads().size();
+    s.mic_status            = mic_cap_.status_label();
+    s.peer_status           = peer_cap_.status_label();
+    s.mic_asr_backend       = mic_q ? qwen_asr_.runtime_backend_label() : whisper_.runtime_backend_label();
+    s.peer_asr_backend      = peer_q ? qwen_asr_.runtime_backend_label()
+                                     : (share_w ? whisper_.runtime_backend_label() : peer_whisper_.runtime_backend_label());
+    s.asr_backend_label     = s.mic_asr_loaded ? s.mic_asr_backend : s.peer_asr_backend;
+    {
+        const std::lock_guard lock{mic_vad_mu_};
+        s.silero_loaded = (mic_vad_model_ && mic_vad_model_->is_loaded());
+        s.mic_speaking  = mic_seg_.is_speaking();
+    }
+    {
+        const std::lock_guard lock{peer_vad_mu_};
+        s.peer_speaking = peer_seg_.is_speaking();
+    }
+    return s;
+}
+
+core::SystemInfo Coordinator::sysinfo() const
+{
+    return sys_;
+}
+
+std::string Coordinator::export_markdown() const
+{
+    const std::lock_guard lock{state_mu_};
+    return session_.export_markdown(snap_.items);
+}
+
+std::string Coordinator::session_jsonl_path() const
+{
+    return session_.session_path();
+}
+
+} // namespace vrctt::pipeline
