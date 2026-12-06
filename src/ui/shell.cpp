@@ -144,29 +144,31 @@ void Shell::toggle_compact()
     (void)settings_.save(core::paths::settings_file());
 }
 
-void Shell::reconcile_asr_for_languages()
+void Shell::reconcile_asr_for_languages(std::string_view prev_mic_asr, std::string_view prev_peer_asr)
 {
     const auto& ml = core::find_language(settings_.my_language);
     const auto& tl = core::find_language(settings_.target_language);
 
-    if (const auto* cur_mic = models_.find(settings_.active_whisper_id);
-        cur_mic && !cur_mic->supports_language(ml.code)) {
-        settings_.active_whisper_id = std::string{ml.recommended_asr_id};
+    const std::string resolved_mic = models_.resolve_asr_model(ml.code, settings_.active_whisper_id, prev_mic_asr);
+    if (resolved_mic != settings_.active_whisper_id) {
+        core::log::info("ASR", "Adjusted Mic S2T for {} ({} -> {})",
+                        ml.short_code, settings_.active_whisper_id, resolved_mic);
+        settings_.active_whisper_id = resolved_mic;
     }
-    const std::string eff_peer = settings_.effective_peer_asr_id();
-    if (const auto* cur_peer = models_.find(eff_peer);
-        cur_peer && !cur_peer->supports_language(tl.code)) {
-        settings_.active_peer_asr_id = (tl.recommended_asr_id == settings_.active_whisper_id)
-            ? std::string{}
-            : std::string{tl.recommended_asr_id};
+
+    const std::string eff_peer      = settings_.effective_peer_asr_id();
+    const std::string resolved_peer = models_.resolve_asr_model(tl.code, eff_peer, prev_peer_asr);
+    const std::string next_peer_id  = (resolved_peer == settings_.active_whisper_id) ? std::string{} : resolved_peer;
+    if (next_peer_id != settings_.active_peer_asr_id) {
+        core::log::info("ASR", "Adjusted VRChat S2T for {} ({} -> {})",
+                        tl.short_code, eff_peer, resolved_peer);
+        settings_.active_peer_asr_id = next_peer_id;
     }
-    if (settings_.active_peer_asr_id == settings_.active_whisper_id) {
-        settings_.active_peer_asr_id.clear();
-    }
+
     settings_.save_current_pair_profile();
     (void)settings_.save(core::paths::settings_file());
-    coord_.apply_audio_and_osc_settings();
-    coord_.reload_asr_models();
+    coord_.sync_language_and_tts();
+    coord_.reload_asr_models(false);
 }
 
 void Shell::select_language_pair(std::string_view my_code, std::string_view tgt_code)
@@ -174,15 +176,19 @@ void Shell::select_language_pair(std::string_view my_code, std::string_view tgt_
     const auto& ml = core::find_language(my_code);
     const auto& tl = core::find_language(tgt_code);
     if (settings_.my_language == ml.code && settings_.target_language == tl.code) { return; }
+    const std::string prev_mic_asr  = settings_.active_whisper_id;
+    const std::string prev_peer_asr = settings_.effective_peer_asr_id();
     settings_.save_current_pair_profile();
     settings_.my_language     = std::string{ml.code};
     settings_.target_language = std::string{tl.code};
     (void)settings_.apply_pair_profile(ml.code, tl.code);
-    reconcile_asr_for_languages();
+    reconcile_asr_for_languages(prev_mic_asr, prev_peer_asr);
 }
 
 void Shell::swap_languages()
 {
+    const std::string prev_mic_asr  = settings_.active_whisper_id;
+    const std::string prev_peer_asr = settings_.effective_peer_asr_id();
     settings_.save_current_pair_profile();
     std::swap(settings_.my_language, settings_.target_language);
     if (!settings_.apply_pair_profile(settings_.my_language, settings_.target_language)) {
@@ -190,7 +196,7 @@ void Shell::swap_languages()
             std::swap(settings_.active_whisper_id, settings_.active_peer_asr_id);
         }
     }
-    reconcile_asr_for_languages();
+    reconcile_asr_for_languages(prev_peer_asr, prev_mic_asr);
 }
 
 void Shell::drain_finished_downloads()
@@ -229,6 +235,7 @@ void Shell::drain_finished_downloads()
                     settings_.active_peer_asr_id.clear();
                 }
             }
+            settings_.save_current_pair_profile();
             save_cfg   = true;
             reload_asr = true;
         } else if (fd.kind == core::ModelKind::silero_vad) {
@@ -469,8 +476,21 @@ void Shell::frame(context& ui)
             : "Delete selected model?";
         const int ans = ui.dialog("Delete Model", msg, {"Delete", "Cancel"});
         if (ans == 1) {
-            std::string err;
-            if (coord_.delete_model_safely(pending_delete_id_, &err)) {
+            std::string       err;
+            const std::string deleted_id = pending_delete_id_;
+            if (coord_.delete_model_safely(deleted_id, &err)) {
+                settings_.scrub_deleted_asr_model(deleted_id);
+                const bool affects_asr =
+                    (deleted_id == settings_.active_whisper_id) ||
+                    (deleted_id == settings_.active_peer_asr_id) ||
+                    (deleted_id.starts_with("llama-runtime") &&
+                     (settings_.active_whisper_id.starts_with("qwen3-asr-") ||
+                      settings_.effective_peer_asr_id().starts_with("qwen3-asr-")));
+                if (affects_asr) {
+                    reconcile_asr_for_languages();
+                } else {
+                    (void)settings_.save(core::paths::settings_file());
+                }
                 ui.toast("Deleted", entry ? entry->name : "Model deleted", toast_kind::info, 2.5f);
             } else {
                 ui.toast("Delete Failed", err, toast_kind::error, 4.0f);

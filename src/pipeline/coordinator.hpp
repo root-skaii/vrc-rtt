@@ -152,7 +152,8 @@ public:
     void stop();
 
     void apply_audio_and_osc_settings();
-    void reload_asr_models();
+    void sync_language_and_tts();
+    void reload_asr_models(bool force_vad = false);
     void reload_env(std::string* status_msg = nullptr);
 
     // Submits manual text from quick-compose bar (sends target-language text directly if unmistakable script, else translates).
@@ -200,6 +201,7 @@ private:
     void asr_worker_loop(bool is_mic);
     void asr_loader_loop();
     void reload_asr_models_impl(const std::string& vad_id,
+                                bool               force_vad,
                                 const std::string& mic_asr_id,
                                 const std::string& peer_asr_id,
                                 const std::string& mic_lang,
@@ -265,7 +267,9 @@ private:
     std::mutex              reload_mu_;
     std::condition_variable reload_cv_;
     bool                    reload_pending_{false};
+    bool                    pending_force_vad_{false};
     std::string             pending_vad_id_;
+    std::string             loaded_vad_path_;
     std::string             pending_mic_asr_id_;
     std::string             pending_peer_asr_id_;
     std::string             pending_mic_lang_;

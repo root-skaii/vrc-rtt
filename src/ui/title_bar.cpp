@@ -69,9 +69,8 @@ void TitleBar::frame(Painter& p,
     } else if (snap.whisper_loading) {
         status_str = "Loading Speech Model...";
         dot_col    = pal.accent_hover;
-    } else if (!snap.whisper_loaded) {
-        status_str = std::format("{} ↔ {} · {}", my_l.short_code, tgt_l.short_code,
-                                 core::provider_short_name(settings.primary_provider));
+    } else if ((settings.mic_enabled && !snap.mic_asr_loaded) || (settings.peer_enabled && !snap.peer_asr_loaded)) {
+        status_str = std::format("{} ↔ {} · S2T Missing", my_l.short_code, tgt_l.short_code);
         dot_col    = pal.warning;
     } else if (snap.vrchat_muted) {
         status_str = "VRChat Muted";

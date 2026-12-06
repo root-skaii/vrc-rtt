@@ -89,6 +89,10 @@ public:
     [[nodiscard]] std::string   path_for_id(std::string_view id) const;
     [[nodiscard]] std::string   extra_path_for_id(std::string_view id) const;
     [[nodiscard]] bool          is_installed(std::string_view id) const;
+    [[nodiscard]] bool          is_asr_runnable(std::string_view id) const;
+    [[nodiscard]] std::string   resolve_asr_model(std::string_view lang_code,
+                                                  std::string_view preferred_id,
+                                                  std::string_view fallback_id = {}) const;
     [[nodiscard]] std::uint64_t installed_size_bytes(std::string_view id) const;
     void                        refresh_install_cache() const;
     [[nodiscard]] std::string   llama_server_exe_path() const;
@@ -131,5 +135,18 @@ private:
     mutable std::unordered_map<std::string, CachedInstallInfo> install_cache_;
     std::unordered_map<std::string, std::shared_ptr<DownloadTask>> tasks_;
 };
+
+// Resolves the best runnable S2T model ID for `lang_code`:
+//   1. Keeps `preferred_id` if compatible & runnable.
+//   2. Keeps `fallback_id` (e.g. previous active model before a stale pair profile) if compatible & runnable.
+//   3. Picks `find_language(lang_code).recommended_asr_id` if runnable.
+//   4. Picks the best runnable compatible S2T model in `catalog`.
+//   5. If nothing compatible is runnable, preserves compatible `preferred_id`, else `recommended_asr_id`.
+[[nodiscard]] std::string resolve_asr_model_for_language(
+    const std::vector<ModelCatalogEntry>&           catalog,
+    std::string_view                                lang_code,
+    std::string_view                                preferred_id,
+    std::string_view                                fallback_id,
+    const std::function<bool(std::string_view id)>& is_runnable);
 
 } // namespace vrctt::core

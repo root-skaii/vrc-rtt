@@ -1243,6 +1243,46 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(loaded.show_back_check == false);
         CHECK(loaded.active_peer_asr_id.empty());
         CHECK(loaded.tts_voice == "af_heart");
+
+        // Deleting a model scrubs stale references from all saved pair profiles
+        loaded.scrub_deleted_asr_model("kotoba-whisper-v2.0-q5_0");
+        CHECK(loaded.apply_pair_profile("ru", "ja"));
+        CHECK(loaded.active_peer_asr_id.empty());
+    }
+
+    // 5. Installed-aware S2T model resolution (prevents stale/deleted pair_profiles from unloading Mic S2T)
+    {
+        core::ModelManager mm;
+        const auto&        cat = mm.catalog();
+
+        // Exact user regression: ru:ja profile points to deleted `whisper-large-v3-ru-q5_0`,
+        // while `parakeet-tdt-0.6b-v3-q8` and `qwen3-asr-1.7b-q8` are installed.
+        auto installed_a = [](std::string_view id) {
+            return id == "parakeet-tdt-0.6b-v3-q8" || id == "qwen3-asr-1.7b-q8" || id == "qwen3-asr-0.6b-q8";
+        };
+        CHECK(core::resolve_asr_model_for_language(cat, "ru", "whisper-large-v3-ru-q5_0",
+                                                   "parakeet-tdt-0.6b-v3-q8", installed_a) ==
+              "parakeet-tdt-0.6b-v3-q8");
+        CHECK(core::resolve_asr_model_for_language(cat, "ja", "qwen3-asr-0.6b-q8",
+                                                   "qwen3-asr-1.7b-q8", installed_a) ==
+              "qwen3-asr-0.6b-q8");
+
+        // Incompatible model (kotoba JA-only) switching to ZH/TW when recommended qwen3-0.6b is NOT installed,
+        // but whisper-large-v3-turbo-q8_0 IS installed -> picks installed compatible model instead of breaking S2T.
+        auto installed_b = [](std::string_view id) {
+            return id == "kotoba-whisper-v2.0-q5_0" || id == "whisper-large-v3-turbo-q8_0";
+        };
+        CHECK(core::resolve_asr_model_for_language(cat, "zh", "kotoba-whisper-v2.0-q5_0", "", installed_b) ==
+              "whisper-large-v3-turbo-q8_0");
+        CHECK(core::resolve_asr_model_for_language(cat, "zh-tw", "parakeet-tdt-0.6b-v3-q8", "", installed_b) ==
+              "whisper-large-v3-turbo-q8_0");
+
+        // Nothing installed yet -> falls back to compatible preferred or language recommendation.
+        auto none_installed = [](std::string_view) { return false; };
+        CHECK(core::resolve_asr_model_for_language(cat, "ja", "parakeet-tdt-0.6b-v3-q8", "", none_installed) ==
+              "whisper-large-v3-turbo-q8_0");
+        CHECK(core::resolve_asr_model_for_language(cat, "ru", "whisper-large-v3-ru-q5_0", "", none_installed) ==
+              "whisper-large-v3-ru-q5_0");
     }
 }
 

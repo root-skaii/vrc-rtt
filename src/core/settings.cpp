@@ -231,6 +231,15 @@ bool Settings::apply_pair_profile(std::string_view my_lang, std::string_view tar
     return false;
 }
 
+void Settings::scrub_deleted_asr_model(std::string_view deleted_id)
+{
+    if (deleted_id.empty()) { return; }
+    for (auto& prof : pair_profiles) {
+        if (prof.mic_asr_id == deleted_id)  { prof.mic_asr_id.clear(); }
+        if (prof.peer_asr_id == deleted_id) { prof.peer_asr_id.clear(); }
+    }
+}
+
 bool Settings::load(std::string_view path)
 {
     strata::config cfg;

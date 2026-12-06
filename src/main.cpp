@@ -52,6 +52,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     (void)glossary.load(core::paths::glossary_file());
 
     core::ModelManager models;
+    // Auto-heal stale/deleted active S2T model IDs on startup if another compatible model is installed.
+    {
+        const std::string resolved_mic  = models.resolve_asr_model(settings.my_language, settings.active_whisper_id);
+        const std::string resolved_peer = models.resolve_asr_model(settings.target_language, settings.effective_peer_asr_id());
+        const std::string next_peer_id  = (resolved_peer == resolved_mic) ? std::string{} : resolved_peer;
+        if (resolved_mic != settings.active_whisper_id || next_peer_id != settings.active_peer_asr_id) {
+            core::log::info("ASR", "Startup S2T reconciliation: mic={} -> {}, peer={} -> {}",
+                            settings.active_whisper_id, resolved_mic,
+                            settings.effective_peer_asr_id(), resolved_peer);
+            settings.active_whisper_id  = resolved_mic;
+            settings.active_peer_asr_id = next_peer_id;
+            settings.save_current_pair_profile();
+            (void)settings.save(core::paths::settings_file());
+        }
+    }
     ui::Theme          theme;
 
     platform::Gpu   gpu;

@@ -80,7 +80,7 @@ private:
     void toggle_peer();
     void toggle_hud();
     void toggle_compact();
-    void reconcile_asr_for_languages();
+    void reconcile_asr_for_languages(std::string_view prev_mic_asr = {}, std::string_view prev_peer_asr = {});
     void select_language_pair(std::string_view my_code, std::string_view tgt_code);
     void swap_languages();
     void sync_env_buffers_from_config();

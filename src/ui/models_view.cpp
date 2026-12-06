@@ -297,7 +297,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                 if (e.kind != core::ModelKind::silero_vad) { continue; }
                 draw_model_row(i, e.id == settings_.active_vad_id, false, {}, true, false, [&] {
                     settings_.active_vad_id = e.id;
-                    coord_.reload_asr_models();
+                    coord_.reload_asr_models(true);
                 });
             }
         }
@@ -391,6 +391,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                                     settings_.active_peer_asr_id.clear();
                                 }
                             }
+                            settings_.save_current_pair_profile();
                             (void)settings_.save(core::paths::settings_file());
                             coord_.reload_asr_models();
                         });

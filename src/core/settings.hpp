@@ -204,6 +204,7 @@ struct Settings {
     void apply_performance_profile(int profile, unsigned logical_cpus);
     void save_current_pair_profile();
     bool apply_pair_profile(std::string_view my_lang, std::string_view target_lang);
+    void scrub_deleted_asr_model(std::string_view deleted_id);
 
     bool load(std::string_view path);
     bool save(std::string_view path) const;

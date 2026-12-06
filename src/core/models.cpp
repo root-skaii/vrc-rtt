@@ -1,6 +1,7 @@
 #include "core/models.hpp"
 
 #include "core/json.hpp"
+#include "core/languages.hpp"
 #include "core/log.hpp"
 #include "core/paths.hpp"
 #include "core/sysinfo.hpp"
@@ -744,6 +745,82 @@ bool ModelManager::is_installed(std::string_view id) const
         return it->second.installed;
     }
     return false;
+}
+
+bool ModelManager::is_asr_runnable(std::string_view id) const
+{
+    const auto* e = find(id);
+    if (e == nullptr || e->kind != ModelKind::whisper_asr) { return false; }
+    if (!is_installed(id)) { return false; }
+    if (id.starts_with("qwen3-asr-")) {
+        return is_installed("llama-runtime-vulkan") ||
+               is_installed("llama-runtime-cuda") ||
+               is_installed("llama-runtime-cpu");
+    }
+    return true;
+}
+
+std::string resolve_asr_model_for_language(
+    const std::vector<ModelCatalogEntry>&           catalog,
+    std::string_view                                lang_code,
+    std::string_view                                preferred_id,
+    std::string_view                                fallback_id,
+    const std::function<bool(std::string_view id)>& is_runnable)
+{
+    const auto find_entry = [&](std::string_view id) -> const ModelCatalogEntry* {
+        if (id.empty()) { return nullptr; }
+        for (const auto& e : catalog) {
+            if (e.id == id && e.kind == ModelKind::whisper_asr) { return &e; }
+        }
+        return nullptr;
+    };
+    const auto usable = [&](std::string_view id) -> bool {
+        const auto* e = find_entry(id);
+        return e != nullptr && e->supports_language(lang_code) && is_runnable(id);
+    };
+
+    if (usable(preferred_id)) { return std::string{preferred_id}; }
+    if (usable(fallback_id))  { return std::string{fallback_id}; }
+
+    const auto& lang = find_language(lang_code);
+    if (usable(lang.recommended_asr_id)) { return std::string{lang.recommended_asr_id}; }
+
+    const ModelCatalogEntry* best       = nullptr;
+    int                      best_score = -1;
+    for (std::size_t i = 0; i < catalog.size(); ++i) {
+        const auto& e = catalog[i];
+        if (e.kind != ModelKind::whisper_asr || !e.supports_language(lang_code) || !is_runnable(e.id)) {
+            continue;
+        }
+        int score = 0;
+        if (!e.supported_lang.empty()) {
+            score = 2000 - static_cast<int>(i);
+        } else if (e.id == "qwen3-asr-1.7b-q8") {
+            score = 1500;
+        } else if (e.id == "qwen3-asr-0.6b-q8") {
+            score = 1400;
+        } else {
+            score = 1000 - static_cast<int>(i);
+        }
+        if (score > best_score) {
+            best_score = score;
+            best       = &e;
+        }
+    }
+    if (best != nullptr) { return best->id; }
+
+    if (const auto* pref = find_entry(preferred_id); pref != nullptr && pref->supports_language(lang_code)) {
+        return pref->id;
+    }
+    return std::string{lang.recommended_asr_id};
+}
+
+std::string ModelManager::resolve_asr_model(std::string_view lang_code,
+                                            std::string_view preferred_id,
+                                            std::string_view fallback_id) const
+{
+    return resolve_asr_model_for_language(catalog_, lang_code, preferred_id, fallback_id,
+                                          [this](std::string_view id) { return is_asr_runnable(id); });
 }
 
 std::uint64_t ModelManager::installed_size_bytes(std::string_view id) const

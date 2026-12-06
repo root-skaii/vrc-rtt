@@ -19,9 +19,11 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
     context&       ui  = p.ui();
     const Palette& pal = p.pal();
 
-    const bool  compact    = settings_.live_compact_mode;
-    const bool  need_setup = (!snap.whisper_loaded || !snap.silero_loaded);
-    const float setup_h    = (need_setup && !compact) ? 34.0f : 0.0f;
+    const bool  compact      = settings_.live_compact_mode;
+    const bool  mic_missing  = settings_.mic_enabled && !snap.mic_asr_loaded;
+    const bool  peer_missing = settings_.peer_enabled && !snap.peer_asr_loaded;
+    const bool  need_setup   = (mic_missing || peer_missing || !snap.silero_loaded);
+    const float setup_h      = (need_setup && !compact) ? 34.0f : 0.0f;
     const float ctrl_h     = ui.frame_height();
     const float strip_h    = compact ? 30.0f : 54.0f;
     const float top_pad    = tokens::space_md; // 10px top & bottom padding
@@ -68,6 +70,12 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                 } else if (snap.whisper_loading) {
                     msg   = "Loading local speech recognition model...";
                     dot_c = pal.accent_hover;
+                } else if (mic_missing && !peer_missing) {
+                    msg = std::format("Mic S2T model ({}) is not installed — pick or download one in Models.",
+                                      settings_.active_whisper_id);
+                } else if (peer_missing && !mic_missing) {
+                    msg = std::format("VRChat S2T model ({}) is not installed — pick or download one in Models.",
+                                      settings_.effective_peer_asr_id());
                 } else {
                     msg = std::format("Download Silero VAD + {} in Models to enable voice recognition.",
                                       coord_.sysinfo().recommended_whisper_id);
@@ -281,8 +289,12 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                 };
 
                 std::string mic_sub;
+                bool        mic_warn = snap.vrchat_muted;
                 if (!settings_.mic_enabled) {
                     mic_sub = "Off (Ctrl+M)";
+                } else if (!snap.mic_asr_loaded) {
+                    mic_sub  = snap.whisper_loading ? "Loading S2T model..." : "S2T model missing (Models)";
+                    mic_warn = !snap.whisper_loading;
                 } else if (snap.vrchat_muted) {
                     mic_sub = "Paused · Muted in VRChat";
                 } else if (settings_.mic_mode == core::MicCaptureMode::push_to_talk) {
@@ -299,15 +311,19 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                                  snap.mic_rms,
                                  snap.mic_speaking,
                                  settings_.mic_enabled,
-                                 snap.vrchat_muted,
+                                 mic_warn,
                                  pal.accent,
                                  [this] { toggle_mic(); });
 
                 ui.row_next();
 
                 std::string peer_sub;
+                bool        peer_warn = false;
                 if (!settings_.peer_enabled) {
                     peer_sub = "Off (Ctrl+L)";
+                } else if (!snap.peer_asr_loaded) {
+                    peer_sub  = snap.whisper_loading ? "Loading S2T model..." : "S2T model missing (Models)";
+                    peer_warn = !snap.whisper_loading;
                 } else if (snap.peer_process_loopback) {
                     peer_sub = snap.peer_speaking
                         ? std::format("Hearing · {}", snap.peer_status)
@@ -316,9 +332,9 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                     peer_sub = snap.peer_status;
                 }
 
-                const bool peer_fallback_warn = settings_.peer_enabled && !snap.peer_process_loopback
+                const bool peer_fallback_warn = peer_warn || (settings_.peer_enabled && !snap.peer_process_loopback
                     && (snap.peer_status.find("Speaker") != std::string::npos
-                        || snap.peer_status.find("System Audio") != std::string::npos);
+                        || snap.peer_status.find("System Audio") != std::string::npos));
 
                 draw_source_card("##peer_card",
                                  settings_.peer_auto_detect_lang

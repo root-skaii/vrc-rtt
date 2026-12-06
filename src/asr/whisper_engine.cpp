@@ -102,7 +102,9 @@ void whisper_ggml_log_cb(ggml_log_level level, const char* text, void*)
     if (sv.empty()) { return; }
     if (level == GGML_LOG_LEVEL_ERROR) {
         if (g_aborting_partial_count.load(std::memory_order_acquire) > 0 &&
-            sv.find("whisper_full_with_state: failed to ") != std::string_view::npos) {
+            (sv.find("whisper_full_with_state: failed to ") != std::string_view::npos ||
+             sv.find("parakeet_chunk: failed to ") != std::string_view::npos ||
+             sv.find("parakeet_full_with_state: failed to ") != std::string_view::npos)) {
             core::log::debug("WHISPER", "{}", sv);
         } else {
             core::log::error("WHISPER", "{}", sv);
@@ -665,11 +667,21 @@ TranscribeResult WhisperEngine::transcribe(int stream_slot, const TranscribeRequ
         struct PkAbortState {
             std::atomic<bool>* flag;
             bool               is_partial;
-        } pk_abort{&abort_partial_, req.is_partial};
+            bool               counted{false};
+            ~PkAbortState()
+            {
+                if (counted) { g_aborting_partial_count.fetch_sub(1, std::memory_order_acq_rel); }
+            }
+        } pk_abort{&abort_partial_, req.is_partial, false};
         if (req.is_partial) {
             pp.abort_callback = [](void* ud) -> bool {
-                auto* a = static_cast<PkAbortState*>(ud);
-                return a->is_partial && a->flag->load(std::memory_order_acquire);
+                auto*      a  = static_cast<PkAbortState*>(ud);
+                const bool ab = a->is_partial && a->flag->load(std::memory_order_acquire);
+                if (ab && !a->counted) {
+                    a->counted = true;
+                    g_aborting_partial_count.fetch_add(1, std::memory_order_acq_rel);
+                }
+                return ab;
             };
             pp.abort_callback_user_data = &pk_abort;
         }
