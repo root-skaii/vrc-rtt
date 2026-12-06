@@ -9,7 +9,7 @@ namespace vrctt::core {
 enum class HardwareTier : std::uint8_t {
     cpu_light,    // < 2 GB VRAM or no Vulkan GPU
     gpu_balanced, // 2..5 GB VRAM GPU
-    gpu_high,     // >= 6 GB VRAM GPU (e.g. RTX 4060 8 GB)
+    gpu_high,     // >= 6 GB VRAM discrete GPU
 };
 
 struct GpuAdapterInfo {

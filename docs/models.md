@@ -38,7 +38,7 @@ This is what hears your voice and VRChat players' voices. It runs **locally on y
 - **Recommended picks**:
   - Look for the **Recommended** badge or the "Recommended for ..." line right above the listthat's usually the best starting point for your language.
   - **Best for Russian, English & European languages**: `Parakeet TDT 0.6B v3 (Q8_0)` (fast Vulkan GPU, zero silence hallucinations) or `(Q4_K)` (blazing fast on pure CPU with 0 VRAM).
-  - **Good all-rounders for Japanese & all 30 languages**: `Whisper Large-v3-Turbo (Q8_0)` or `(Q5_0)` — fast and works across all 30 languages.
+  - **Good all-rounders for Japanese & all 30 languages**: `Whisper Large-v3-Turbo (Q8_0)` or `(Q5_0)` - fast and works across all 30 languages.
   - **Language specialists**: Dedicated models for Russian, Japanese (`Kotoba-Whisper`), English, and German give even cleaner results for those languages.
   - **Older PC / laptop without a dedicated graphics card**: Pick `Whisper Small (Q5_1)` or `Whisper Base (Q5_1)`.
   - **`Qwen3-ASR (0.6B / 1.7B)`**: A newer multilingual voice recognizer that's especially accurate for Chinese, Korean, and Japanese. *(Requires downloading a `llama-server` runtime in Section 4.)*
@@ -49,7 +49,7 @@ This is what hears your voice and VRChat players' voices. It runs **locally on y
 
 You only need this section if you want **100% offline translation** (with **Local Offline Translator** selected in the **Engines** tab).
 
-- **Dedicated MT**: Models built specifically for translation (fast, small, stay on task—great defaults like `PLaMo 3 Translate 2B` for Japanese pairs or `HY-MT3 1.8B` for general pairs).
+- **Dedicated MT**: Models built specifically for translation (fast, small, stay on task-great defaults like `PLaMo 3 Translate 2B` for Japanese pairs or `HY-MT3 1.8B` for general pairs).
 - **Chat**: General-purpose local AI models (like `Gemma 4 E2B`, `Tiny Aya Global`, or `Qwen3.5`) that also follow custom tone/style instructions.
 
 ---

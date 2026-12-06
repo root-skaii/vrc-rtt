@@ -152,7 +152,7 @@ struct Settings {
     }
 
     // Translation & Languages (ISO 639-1 codes from `core/languages.hpp`)
-    std::string        my_language{"ru"};     // Language you speak on your mic
+    std::string        my_language{"ru"};     // Spoken microphone language
     std::string        target_language{"ja"}; // Language heard in VRChat / sent to Chatbox
     std::string        language_presets{"ru:ja,ru:en,en:ja"};
     bool               per_pair_profiles{true};

@@ -41,7 +41,8 @@ Every feature is explained in plain English (with no engineering background need
 
 - [**Live Console & Mini-HUD**](docs/live-and-hud.md)  Picking languages, tone styles, reviewing before sending, and using the floating overlay.
 - [**Translation Engines & API Keys**](docs/engines.md)  Choosing between Google Translate, smarter online AI services, or offline translation.
-- [**Speech & Local Models**](docs/models.md)  What VAD, Whisper, Qwen3-ASR, GGUF, and `llama-server` actually mean, and which ones to download.
+- [**Speech & Local Models**](docs/models.md)  What VAD, Whisper, Parakeet, Qwen3-ASR, GGUF, and `llama-server` actually mean, and which ones to download.
+- [**Local AI Benchmarks**](docs/benchmarks.md)  Measured latency, accuracy, hallucination, and translation-quality comparisons across local S2T and offline GGUF models.
 - [**Audio, VRChat OSC, TTS & Glossary**](docs/audio-osc-settings.md)  Mic setup, Push-to-Talk, Echo Guard, keeping VRChat lag-free, optional voice readback, custom word lists, and blocking phantom text.
 - [**Diagnostics, Logs & File Locations**](docs/diagnostics-and-files.md)  Checking speed, troubleshooting, finding saved files, and portable mode.
 
@@ -80,6 +81,12 @@ ctest --test-dir build\dev --output-on-failure
 
 ---
 
+## Acknowledgments
+
+Portions of this project's documentation and code were developed with assistance from Gemini (Google). Design decisions, architecture, and direction are the author's own.
+
+---
+
 ## License
 
-MIT [LICENSE](LICENSE)
+[MIT LICENSE](LICENSE)

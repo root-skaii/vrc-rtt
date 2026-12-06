@@ -524,7 +524,7 @@ void OscQueryService::mdns_loop()
             const std::span<const std::uint8_t> pkt{buf, static_cast<std::size_t>(n)};
             const std::uint16_t flags = read_u16(pkt, 2);
 
-            // If someone queries for _oscjson._tcp or _osc._udp, reply with our service announcement
+            // Reply to _oscjson._tcp / _osc._udp queries with the OSCQuery service announcement
             if ((flags & 0x8000u) == 0) {
                 const std::string_view raw{reinterpret_cast<const char*>(buf), static_cast<std::size_t>(n)};
                 if (raw.find("_oscjson") != std::string_view::npos || raw.find("_osc") != std::string_view::npos) {

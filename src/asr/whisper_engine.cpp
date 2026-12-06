@@ -722,9 +722,8 @@ TranscribeResult WhisperEngine::transcribe(int stream_slot, const TranscribeRequ
     }
 
     // Fast real-time decoding with temperature_inc=0 and bounded max_tokens:
-    // 4-layer distilled Whisper Turbo & Kotoba decoders exhibit phrase-duplication loops under beam search
-    // on short utterances (verified in benchmarks: beam=2 jumped EU+RU WER from 6.2% -> 32.3%), so clamp
-    // them to Greedy (beam=1) while allowing Beam Search (2-3) on full 24/32-layer models.
+    // 4-layer distilled Whisper Turbo and Kotoba decoders exhibit phrase-duplication loops under beam search
+    // on short utterances, so clamp them to Greedy (beam=1) while allowing Beam Search (2-3) on full 24/32-layer models.
     const std::string model_lo       = core::text::to_lower_ascii(model_path_);
     const bool        is_turbo_model = (model_lo.find("turbo") != std::string::npos);
     const bool        is_distilled   = (model_lo.find("kotoba") != std::string::npos);

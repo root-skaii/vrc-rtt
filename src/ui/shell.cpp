@@ -465,7 +465,7 @@ void Shell::frame(context& ui)
     if (!pending_delete_id_.empty()) {
         const auto* entry = models_.find(pending_delete_id_);
         const std::string msg = entry
-            ? std::format("Delete '{}' from disk?\nYou can re-download it anytime.", entry->name)
+            ? std::format("Delete '{}' from disk?\nIt can be re-downloaded anytime.", entry->name)
             : "Delete selected model?";
         const int ans = ui.dialog("Delete Model", msg, {"Delete", "Cancel"});
         if (ans == 1) {

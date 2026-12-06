@@ -252,6 +252,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                             ui.set_next_item_align(halign::stretch);
                             if (p.icon_btn(glyph::trash, "Delete", button_variant::danger)) {
                                 pending_delete_id_ = entry.id;
+                                ui.open_modal("Delete Model");
                             }
                         }
                     } else {
@@ -259,6 +260,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         ui.set_next_item_align(halign::right);
                         if (p.icon_btn(glyph::trash, "Delete", button_variant::danger)) {
                             pending_delete_id_ = entry.id;
+                            ui.open_modal("Delete Model");
                         }
                     }
                 } else {

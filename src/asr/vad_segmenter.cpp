@@ -183,7 +183,7 @@ void VadSegmenter::finalize_utterance(bool valley_split)
 {
     std::vector<float> tail_carry;
     if (valley_split && utterance_.size() > static_cast<std::size_t>(k_sample_rate * 2)) {
-        // Search the last 1.2s for the lowest-energy 32ms window so we don't slice mid-syllable.
+        // Search the last 1.2s for the lowest-energy 32ms window to avoid slicing mid-syllable.
         const std::size_t search_span = static_cast<std::size_t>(k_sample_rate * 12 / 10);
         const std::size_t start_idx   = utterance_.size() - std::min(search_span, utterance_.size());
         std::size_t       best_cut    = utterance_.size();

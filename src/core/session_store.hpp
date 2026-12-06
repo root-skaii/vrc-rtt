@@ -8,8 +8,8 @@
 namespace vrctt::core {
 
 enum class UtteranceDirection : std::uint8_t {
-    outgoing          = 0, // Your mic / typed input -> target language -> VRChat OSC
-    incoming          = 1, // VRChat audio -> my language -> UI & Mini-HUD
+    outgoing          = 0, // Local mic / typed input -> target language -> VRChat OSC
+    incoming          = 1, // VRChat audio -> native language -> UI & Mini-HUD
     outgoing_ru_to_ja = outgoing,
     incoming_ja_to_ru = incoming,
 };

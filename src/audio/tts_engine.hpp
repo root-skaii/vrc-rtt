@@ -21,8 +21,8 @@ enum class TtsProvider : std::uint8_t {
 };
 
 enum class TtsDirectionMode : std::uint8_t {
-    incoming_only = 0, // Speak translated VRChat voices into your headphones
-    outgoing_only = 1, // Speak your translated outgoing text (e.g. into headphones or VB-CABLE)
+    incoming_only = 0, // Speak translated incoming VRChat voices
+    outgoing_only = 1, // Speak translated outgoing text (e.g., to headphones or VB-CABLE)
     both          = 2,
 };
 
