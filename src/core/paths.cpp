@@ -74,6 +74,11 @@ std::string llama_runtime_dir()
     return join(models_dir(), "llama-runtime");
 }
 
+std::string sherpa_runtime_dir()
+{
+    return join(models_dir(), "sherpa-runtime");
+}
+
 std::string logs_dir()
 {
     return join(config_dir(), "logs");

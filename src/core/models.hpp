@@ -20,6 +20,8 @@ enum class ModelKind : std::uint8_t {
     silero_vad,
     local_llm_gguf,
     llama_runtime,
+    sherpa_runtime,
+    audio_enhancer,
 };
 
 struct ModelCatalogEntry {
@@ -96,6 +98,7 @@ public:
     [[nodiscard]] std::uint64_t installed_size_bytes(std::string_view id) const;
     void                        refresh_install_cache() const;
     [[nodiscard]] std::string   llama_server_exe_path() const;
+    [[nodiscard]] std::string   sherpa_dll_path() const;
 
     // Starts concurrent background download for `id`. Returns false only if `id` (or another runtime sharing `runtime/`) is active.
     // `on_finished(id, ok)` runs on the worker thread; `on_wake()` pings UI.

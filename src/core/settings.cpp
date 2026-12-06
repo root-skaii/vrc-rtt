@@ -18,6 +18,7 @@ const char* provider_display_name(TranslatorProvider p) noexcept
     case TranslatorProvider::google_free:       return "Google Translate (Free)";
     case TranslatorProvider::local_llm:         return "Local GGUF";
     case TranslatorProvider::custom_openai:     return "Custom OpenAI API";
+    case TranslatorProvider::deepl:             return "DeepL API";
     }
     return "OpenCode Go";
 }
@@ -31,6 +32,7 @@ const char* provider_short_name(TranslatorProvider p) noexcept
     case TranslatorProvider::google_free:       return "Google Free";
     case TranslatorProvider::local_llm:         return "Local GGUF";
     case TranslatorProvider::custom_openai:     return "Custom API";
+    case TranslatorProvider::deepl:             return "DeepL";
     }
     return "OpenCode";
 }
@@ -156,7 +158,7 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
     const unsigned cpus = std::max(2u, logical_cpus);
     if (perf_profile == 1) {
         // VRChat Low-Lag: protect VRChat's single main thread and GPU frame pacing above all else.
-        whisper_dynamic_ctx       = true;
+        whisper_dynamic_ctx       = false;
         whisper_beam_size         = 1;
         live_partial_preview      = false;
         pause_partials_in_vrchat  = true;
@@ -168,7 +170,7 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
     } else if (perf_profile == 2) {
         // Max Speed: lowest end-to-end latency for benchmarking or high-end PCs.
         whisper_dynamic_ctx       = true;
-        whisper_beam_size         = 2;
+        whisper_beam_size         = 1;
         live_partial_preview      = true;
         pause_partials_in_vrchat  = false;
         low_priority_ai           = false;
@@ -177,9 +179,9 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
         local_llm_threads         = static_cast<int>(std::clamp(cpus / 2u, 4u, 8u));
         local_llm_idle_unload_min = 0;
     } else {
-        // Balanced (default): fast + smooth with VRChat.
-        whisper_dynamic_ctx       = true;
-        whisper_beam_size         = 2;
+        // Balanced (default): fast + clean accuracy + smooth with VRChat.
+        whisper_dynamic_ctx       = false;
+        whisper_beam_size         = 1;
         live_partial_preview      = true;
         pause_partials_in_vrchat  = true;
         low_priority_ai           = true;
@@ -288,6 +290,8 @@ bool Settings::load(std::string_view path)
     peer_vad_min_silence_ms = std::clamp(cfg.get_int("audio", "peer_vad_min_silence_ms", peer_vad_min_silence_ms), 180, 1500);
     vad_min_speech_ms  = std::clamp(cfg.get_int("audio", "vad_min_speech_ms", vad_min_speech_ms), 80, 800);
     vad_max_speech_ms  = std::clamp(cfg.get_int("audio", "vad_max_speech_ms", vad_max_speech_ms), 3000, 20000);
+    adaptive_endpoint  = cfg.get_bool("audio", "adaptive_endpoint", adaptive_endpoint);
+    gtcrn_mic_denoiser = cfg.get_bool("audio", "gtcrn_mic_denoiser", gtcrn_mic_denoiser);
     sync_vrchat_mute   = cfg.get_bool("audio", "sync_vrchat_mute", sync_vrchat_mute);
 
     if (auto w = cfg.get("asr", "whisper_id", active_whisper_id); !w.empty()) { active_whisper_id = std::string{w}; }
@@ -329,7 +333,7 @@ bool Settings::load(std::string_view path)
         std::clamp(cfg.get_int("translate", "mode", static_cast<int>(translator_mode)), 0, 3));
     if (!cfg.get("translate", "primary_provider").empty()) {
         primary_provider = static_cast<TranslatorProvider>(
-            std::clamp(cfg.get_int("translate", "primary_provider", static_cast<int>(primary_provider)), 0, 5));
+            std::clamp(cfg.get_int("translate", "primary_provider", static_cast<int>(primary_provider)), 0, 6));
         fallback_provider = static_cast<FallbackProvider>(
             std::clamp(cfg.get_int("translate", "fallback_provider", static_cast<int>(fallback_provider)), 0, 2));
     } else {
@@ -440,6 +444,8 @@ bool Settings::save(std::string_view path) const
     cfg.set_int("audio", "peer_vad_min_silence_ms", peer_vad_min_silence_ms);
     cfg.set_int("audio", "vad_min_speech_ms", vad_min_speech_ms);
     cfg.set_int("audio", "vad_max_speech_ms", vad_max_speech_ms);
+    cfg.set_bool("audio", "adaptive_endpoint", adaptive_endpoint);
+    cfg.set_bool("audio", "gtcrn_mic_denoiser", gtcrn_mic_denoiser);
     cfg.set_bool("audio", "sync_vrchat_mute", sync_vrchat_mute);
 
     cfg.set("asr", "whisper_id", active_whisper_id);

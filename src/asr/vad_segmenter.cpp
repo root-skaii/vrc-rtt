@@ -150,11 +150,22 @@ void VadSegmenter::process_window(std::span<const float> win, float prob)
         ++silence_windows_;
     }
 
+    // Adaptive short-utterance endpointing: crisp 1-2 word replies ("Да!", "はい!", "OK") end cleanly
+    // without needing the full mid-sentence thinking pause, shaving ~120-180 ms off perceived RTT.
+    int eff_sil_wins = min_sil_wins;
+    if (params_.adaptive_endpoint && params_.min_silence_ms > 220) {
+        const int active_speech_wins = active_windows_ - silence_windows_;
+        if (active_speech_wins >= min_speech_wins && active_speech_wins <= (1800 / k_window_ms)) {
+            const int short_sil_ms = std::min(params_.min_silence_ms, std::max(220, (params_.min_silence_ms * 7) / 10));
+            eff_sil_wins           = std::max(1, (short_sil_ms + k_window_ms - 1) / k_window_ms);
+        }
+    }
+
     // Nonstop speaker clause split: once continuous speech exceeds `soft_split_ms` (e.g. 5.5s),
     // split cleanly on the very next brief breath (`soft_silence_ms`, ~160ms) instead of waiting for hard cut.
     const bool soft_breath_cut = (active_windows_ >= soft_split_wins) && (silence_windows_ >= soft_sil_wins);
 
-    if (silence_windows_ >= min_sil_wins || soft_breath_cut) {
+    if (silence_windows_ >= eff_sil_wins || soft_breath_cut) {
         if (active_windows_ >= min_speech_wins) {
             finalize_utterance(false);
         } else {

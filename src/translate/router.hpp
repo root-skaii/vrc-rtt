@@ -73,6 +73,8 @@ public:
         std::atomic<bool>*                              cancel_flag     = nullptr);
 
     void stop_local() { llama_.stop(); }
+    // Boots `llama-server` in the background and runs a 1-token warmup pass on GPU so utterance #1 has no cold-start stall.
+    bool prewarm_local(const core::Settings& settings, std::string* err_out = nullptr);
     bool unload_local_if_idle(int idle_minutes) { return llama_.unload_if_idle(idle_minutes); }
     void clear_cache() { cache_.clear(); }
     [[nodiscard]] std::size_t   cache_size() const { return cache_.size(); }

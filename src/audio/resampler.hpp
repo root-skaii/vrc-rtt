@@ -31,12 +31,18 @@ public:
     [[nodiscard]] int dst_rate() const noexcept { return dst_rate_; }
 
 private:
+    void build_filter_table();
+
     int                src_rate_{48000};
     int                dst_rate_{16000};
     double             step_{3.0};
     double             phase_{0.0};
+    int                int_decim_{0}; // >0 when src_rate is an exact integer multiple of dst_rate
     std::vector<float> history_;
+    std::vector<float> poly_table_;   // (k_phases + 1) * k_taps precomputed Kaiser-sinc kernel
     static constexpr int k_half_taps = 16;
+    static constexpr int k_taps      = k_half_taps * 2;
+    static constexpr int k_phases    = 256;
 };
 
 // Computes RMS and Peak amplitude in [0, 1].

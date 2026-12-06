@@ -1,4 +1,5 @@
 #include "asr/qwen_asr_engine.hpp"
+#include "asr/sherpa_engine.hpp"
 #include "asr/whisper_engine.hpp"
 #include "core/glossary.hpp"
 #include "core/json.hpp"
@@ -34,7 +35,14 @@ std::string read_text_file(const std::string& path)
 {
     std::ifstream f(std::filesystem::path(core::text::widen(path)), std::ios::binary);
     if (!f) { return {}; }
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+    return s;
 }
 
 bool load_wav_16k_mono(const std::string& path, std::vector<float>& out, std::string& err)
@@ -172,10 +180,12 @@ int run_asr_bench(const std::string& model_id,
         return 4;
     }
 
-    const bool is_qwen = model_id.starts_with("qwen3-asr-");
+    const bool is_qwen   = model_id.starts_with("qwen3-asr-");
+    const bool is_sherpa = model_id.starts_with("sherpa-");
 
-    asr::WhisperEngine whisper;
-    asr::QwenAsrEngine qwen;
+    asr::WhisperEngine   whisper;
+    asr::QwenAsrEngine   qwen;
+    asr::SherpaAsrEngine sherpa;
 
     std::string load_err;
     const auto  t_load0 = std::chrono::steady_clock::now();
@@ -185,6 +195,10 @@ int run_asr_bench(const std::string& model_id,
                                  models.path_for_id(model_id),
                                  models.extra_path_for_id(model_id),
                                  use_gpu, port, &load_err, threads, -1, false, false);
+    } else if (is_sherpa) {
+        loaded = sherpa.load_model(models.sherpa_dll_path(),
+                                   models.path_for_id(model_id),
+                                   model_id, threads, &load_err);
     } else {
         loaded = whisper.load_model(models.path_for_id(model_id), use_gpu, &load_err, "en", -1);
     }
@@ -200,7 +214,8 @@ int run_asr_bench(const std::string& model_id,
     root.set("dynamic_audio_ctx", dyn_ctx);
     root.set("load_ms", load_ms);
     root.set("loaded", loaded);
-    root.set("backend", is_qwen ? qwen.runtime_backend_label() : whisper.runtime_backend_label());
+    root.set("backend", is_qwen ? qwen.runtime_backend_label()
+                                : (is_sherpa ? sherpa.runtime_backend_label() : whisper.runtime_backend_label()));
     if (!loaded) {
         root.set("load_error", load_err);
         std::cout << root.dump(true) << "\n";
@@ -237,7 +252,9 @@ int run_asr_bench(const std::string& model_id,
         req.beam_size         = beam_size;
         req.dynamic_audio_ctx = dyn_ctx;
 
-        asr::TranscribeResult tr = is_qwen ? qwen.transcribe(req) : whisper.transcribe(0, req);
+        asr::TranscribeResult tr = is_qwen
+            ? qwen.transcribe(req)
+            : (is_sherpa ? sherpa.transcribe(req) : whisper.transcribe(0, req));
         row.set("ok", tr.ok);
         row.set("elapsed_ms", tr.elapsed_ms);
         row.set("rtf", dur_s > 0.0 ? (tr.elapsed_ms / 1000.0) / dur_s : 0.0);
@@ -249,8 +266,9 @@ int run_asr_bench(const std::string& model_id,
     }
 
     root.set("results", std::move(results));
-    if (is_qwen) { qwen.unload_model(); }
-    else         { whisper.unload_model(); }
+    if (is_qwen)        { qwen.unload_model(); }
+    else if (is_sherpa) { sherpa.unload_model(); }
+    else                { whisper.unload_model(); }
 
     std::cout << root.dump(true) << "\n";
     return 0;

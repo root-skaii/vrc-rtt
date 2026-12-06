@@ -220,6 +220,10 @@ HttpResponse http_get_headers(std::string_view url,
 
         DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         ::WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        (void)::WinHttpSetOption(req.h, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+#endif
         if (!user_agent.empty()) {
             apply_headers(req.h, {{"User-Agent", std::string{user_agent}}});
         }

@@ -247,11 +247,16 @@ void Coordinator::start(std::function<void()> wake_ui)
     stop_req_.store(false, std::memory_order_release);
     session_.start_new_session(core::paths::sessions_dir(), settings_.save_session_jsonl);
 
-    mic_asr_.thread    = std::jthread{[this] { asr_worker_loop(true); }};
-    peer_asr_.thread   = std::jthread{[this] { asr_worker_loop(false); }};
-    asr_loader_thread_ = std::jthread{[this] { asr_loader_loop(); }};
+    mic_asr_.thread     = std::jthread{[this] { asr_worker_loop(true); }};
+    peer_asr_.thread    = std::jthread{[this] { asr_worker_loop(false); }};
+    outgoing_tx_.thread = std::jthread{[this] { translate_lane_loop(true); }};
+    incoming_tx_.thread = std::jthread{[this] { translate_lane_loop(false); }};
+    asr_loader_thread_  = std::jthread{[this] { asr_loader_loop(); }};
     reload_asr_models();
     apply_audio_and_osc_settings();
+    if (settings_.primary_provider == core::TranslatorProvider::local_llm) {
+        prewarm_local_llm_async();
+    }
 }
 
 void Coordinator::stop()
@@ -263,10 +268,14 @@ void Coordinator::stop()
     tts_.stop();
     mic_asr_.cv.notify_all();
     peer_asr_.cv.notify_all();
+    outgoing_tx_.cv.notify_all();
+    incoming_tx_.cv.notify_all();
     reload_cv_.notify_all();
     if (asr_loader_thread_.joinable()) { asr_loader_thread_.join(); }
     if (mic_asr_.thread.joinable()) { mic_asr_.thread.join(); }
     if (peer_asr_.thread.joinable()) { peer_asr_.thread.join(); }
+    if (outgoing_tx_.thread.joinable()) { outgoing_tx_.thread.join(); }
+    if (incoming_tx_.thread.joinable()) { incoming_tx_.thread.join(); }
 
     std::vector<TranslateWorker> remaining_workers;
     {
@@ -278,14 +287,19 @@ void Coordinator::stop()
     {
         const std::lock_guard lock{mic_vad_mu_};
         if (mic_vad_model_) { mic_vad_model_->unload(); }
+        if (mic_ten_vad_) { mic_ten_vad_->unload(); }
     }
     {
         const std::lock_guard lock{peer_vad_mu_};
         if (peer_vad_model_) { peer_vad_model_->unload(); }
+        if (peer_ten_vad_) { peer_ten_vad_->unload(); }
     }
+    mic_gtcrn_.unload();
     whisper_.unload_model();
     peer_whisper_.unload_model();
     qwen_asr_.unload_model();
+    mic_sherpa_.unload_model();
+    peer_sherpa_.unload_model();
     router_.stop_local();
 }
 
@@ -307,9 +321,12 @@ void Coordinator::reload_asr_models(bool force_vad)
         pending_use_gpu_       = settings_.whisper_use_gpu;
         pending_gpu_device_    = settings_.whisper_gpu_device;
         pending_cpu_threads_   = settings_.local_llm_threads;
-        pending_low_priority_  = settings_.low_priority_ai;
-        pending_reserve_cores_ = settings_.reserve_vrchat_cores;
-        reload_pending_        = true;
+        pending_low_priority_    = settings_.low_priority_ai;
+        pending_reserve_cores_   = settings_.reserve_vrchat_cores;
+        pending_gtcrn_enabled_   = settings_.gtcrn_mic_denoiser;
+        pending_mic_vad_thresh_  = settings_.vad_threshold;
+        pending_peer_vad_thresh_ = settings_.peer_vad_threshold;
+        reload_pending_          = true;
         asr_reload_busy_.store(true, std::memory_order_release);
     }
     reload_cv_.notify_all();
@@ -329,8 +346,11 @@ void Coordinator::asr_loader_loop()
         bool        use_gpu       = true;
         int         gpu_device    = -1;
         int         cpu_threads   = 4;
-        bool        low_priority  = true;
-        bool        reserve_cores = true;
+        bool        low_priority    = true;
+        bool        reserve_cores   = true;
+        bool        gtcrn_enabled   = false;
+        float       mic_vad_thresh  = 0.45f;
+        float       peer_vad_thresh = 0.45f;
         {
             std::unique_lock lock{reload_mu_};
             reload_cv_.wait(lock, [&] { return stop_req_.load(std::memory_order_acquire) || reload_pending_; });
@@ -346,13 +366,17 @@ void Coordinator::asr_loader_loop()
             cpu_threads        = pending_cpu_threads_;
             low_priority       = pending_low_priority_;
             reserve_cores      = pending_reserve_cores_;
+            gtcrn_enabled      = pending_gtcrn_enabled_;
+            mic_vad_thresh     = pending_mic_vad_thresh_;
+            peer_vad_thresh    = pending_peer_vad_thresh_;
             pending_force_vad_ = false;
             reload_pending_    = false;
             asr_reload_busy_.store(true, std::memory_order_release);
         }
         push_wake();
         reload_asr_models_impl(vad_id, force_vad, mic_id, peer_id, mic_lang, peer_lang, use_gpu,
-                               gpu_device, cpu_threads, low_priority, reserve_cores);
+                               gpu_device, cpu_threads, low_priority, reserve_cores,
+                               gtcrn_enabled, mic_vad_thresh, peer_vad_thresh);
         {
             const std::lock_guard lock{reload_mu_};
             if (!reload_pending_) {
@@ -374,7 +398,10 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
                                          int                gpu_device,
                                          int                cpu_threads,
                                          bool               low_priority,
-                                         bool               reserve_cores)
+                                         bool               reserve_cores,
+                                         bool               gtcrn_enabled,
+                                         float              mic_vad_thresh,
+                                         float              peer_vad_thresh)
 {
     const std::lock_guard exec_lock{asr_reload_exec_mu_};
     std::string           dll_err;
@@ -384,43 +411,93 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
         core::log::warn("ASR", "{}", dll_err);
     }
 
-    // Load Silero VAD models only when missing, changed, or explicitly forced (avoids resetting live speech on language switch).
-    const std::string vad_path = models_.path_for_id(vad_id);
+    // Load VAD (TEN VAD via Sherpa-ONNX when selected & runnable, else Silero VAD v6).
+    const std::string sherpa_dll = models_.sherpa_dll_path();
+    const bool        want_ten   = (vad_id == "ten-vad") && models_.is_installed("ten-vad") && !sherpa_dll.empty();
+    const std::string eff_vad_id = want_ten ? std::string{"ten-vad"} : std::string{"silero-vad-v6"};
+    const std::string vad_path   = models_.path_for_id(eff_vad_id);
     bool              vad_already_ready = false;
     {
         const std::lock_guard mlock{mic_vad_mu_};
         const std::lock_guard plock{peer_vad_mu_};
+        const bool silero_ok = mic_vad_model_ && mic_vad_model_->is_loaded() &&
+                               peer_vad_model_ && peer_vad_model_->is_loaded();
+        const bool ten_ok    = mic_ten_vad_ && mic_ten_vad_->is_loaded() &&
+                               peer_ten_vad_ && peer_ten_vad_->is_loaded();
         vad_already_ready = !force_vad &&
                             !vad_path.empty() &&
                             loaded_vad_path_ == vad_path &&
-                            mic_vad_model_ && mic_vad_model_->is_loaded() &&
-                            peer_vad_model_ && peer_vad_model_->is_loaded();
+                            (want_ten ? ten_ok : silero_ok);
     }
     if (!vad_already_ready) {
-        if (!vad_path.empty() && models_.is_installed(vad_id)) {
-            auto next_mic  = whisper_.create_vad();
-            auto next_peer = whisper_.create_vad();
-            if (next_mic) { (void)next_mic->load(vad_path, 1); }
-            if (next_peer) { (void)next_peer->load(vad_path, 1); }
-            std::unique_ptr<asr::SileroVadInstance> old_mic;
-            std::unique_ptr<asr::SileroVadInstance> old_peer;
-            {
-                const std::lock_guard lock{mic_vad_mu_};
-                old_mic        = std::move(mic_vad_model_);
-                mic_vad_model_ = std::move(next_mic);
-                mic_seg_.reset();
+        bool loaded_ten = false;
+        if (want_ten) {
+            auto next_mic  = std::make_unique<asr::SherpaTenVadInstance>();
+            auto next_peer = std::make_unique<asr::SherpaTenVadInstance>();
+            const bool ok_m = next_mic->load(sherpa_dll, vad_path, mic_vad_thresh, 1);
+            const bool ok_p = next_peer->load(sherpa_dll, vad_path, peer_vad_thresh, 1);
+            if (ok_m && ok_p) {
+                std::unique_ptr<asr::SileroVadInstance>    old_sil_m, old_sil_p;
+                std::unique_ptr<asr::SherpaTenVadInstance> old_ten_m, old_ten_p;
+                {
+                    const std::lock_guard lock{mic_vad_mu_};
+                    old_sil_m    = std::move(mic_vad_model_);
+                    old_ten_m    = std::move(mic_ten_vad_);
+                    mic_ten_vad_ = std::move(next_mic);
+                    mic_seg_.reset();
+                }
+                {
+                    const std::lock_guard lock{peer_vad_mu_};
+                    old_sil_p     = std::move(peer_vad_model_);
+                    old_ten_p     = std::move(peer_ten_vad_);
+                    peer_ten_vad_ = std::move(next_peer);
+                    peer_seg_.reset();
+                }
+                loaded_vad_path_ = vad_path;
+                loaded_ten       = true;
+            } else {
+                core::log::warn("VAD", "TEN VAD failed to initialize; falling back to Silero VAD");
             }
-            {
-                const std::lock_guard lock{peer_vad_mu_};
-                old_peer        = std::move(peer_vad_model_);
-                peer_vad_model_ = std::move(next_peer);
-                peer_seg_.reset();
-            }
-            loaded_vad_path_ = vad_path;
-        } else {
-            loaded_vad_path_.clear();
-            core::log::warn("VAD", "Silero VAD model not downloaded yet (using energy fallback until installed)");
         }
+        if (!loaded_ten) {
+            const std::string sil_path = models_.path_for_id("silero-vad-v6");
+            if (!sil_path.empty() && models_.is_installed("silero-vad-v6")) {
+                auto next_mic  = whisper_.create_vad();
+                auto next_peer = whisper_.create_vad();
+                if (next_mic) { (void)next_mic->load(sil_path, 1); }
+                if (next_peer) { (void)next_peer->load(sil_path, 1); }
+                std::unique_ptr<asr::SileroVadInstance>    old_mic, old_peer;
+                std::unique_ptr<asr::SherpaTenVadInstance> old_ten_m, old_ten_p;
+                {
+                    const std::lock_guard lock{mic_vad_mu_};
+                    old_ten_m      = std::move(mic_ten_vad_);
+                    old_mic        = std::move(mic_vad_model_);
+                    mic_vad_model_ = std::move(next_mic);
+                    mic_seg_.reset();
+                }
+                {
+                    const std::lock_guard lock{peer_vad_mu_};
+                    old_ten_p       = std::move(peer_ten_vad_);
+                    old_peer        = std::move(peer_vad_model_);
+                    peer_vad_model_ = std::move(next_peer);
+                    peer_seg_.reset();
+                }
+                loaded_vad_path_ = sil_path;
+            } else {
+                loaded_vad_path_.clear();
+                core::log::warn("VAD", "Neural VAD model not downloaded yet (using energy fallback until installed)");
+            }
+        }
+    }
+
+    // Load optional GTCRN neural speech denoiser when installed & enabled.
+    const std::string gtcrn_path = models_.path_for_id("gtcrn-denoiser");
+    if (gtcrn_enabled && !sherpa_dll.empty() && models_.is_installed("gtcrn-denoiser")) {
+        if (!mic_gtcrn_.is_loaded() || mic_gtcrn_.loaded_model_path() != gtcrn_path) {
+            (void)mic_gtcrn_.load(sherpa_dll, gtcrn_path, 2);
+        }
+    } else if (mic_gtcrn_.is_loaded()) {
+        mic_gtcrn_.unload();
     }
 
     if (stop_req_.load(std::memory_order_acquire)) { return; }
@@ -428,36 +505,61 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
     const std::string eff_peer_id = peer_asr_id.empty() ? mic_asr_id : peer_asr_id;
     const bool        mic_qwen    = mic_asr_id.starts_with("qwen3-asr-");
     const bool        peer_qwen   = eff_peer_id.starts_with("qwen3-asr-");
-    const bool        share_w     = (!mic_qwen && !peer_qwen && mic_asr_id == eff_peer_id);
+    const bool        mic_sherpa  = mic_asr_id.starts_with("sherpa-");
+    const bool        peer_sherpa = eff_peer_id.starts_with("sherpa-");
+    const bool        share_w     = (!mic_qwen && !peer_qwen && !mic_sherpa && !peer_sherpa && mic_asr_id == eff_peer_id);
+    const bool        share_s     = (mic_sherpa && peer_sherpa && mic_asr_id == eff_peer_id);
 
     mic_uses_qwen_.store(mic_qwen, std::memory_order_release);
     peer_uses_qwen_.store(peer_qwen, std::memory_order_release);
+    mic_uses_sherpa_.store(mic_sherpa, std::memory_order_release);
+    peer_uses_sherpa_.store(peer_sherpa, std::memory_order_release);
     peer_shares_mic_whisper_.store(share_w, std::memory_order_release);
+    peer_shares_mic_sherpa_.store(share_s, std::memory_order_release);
 
     std::string last_err;
 
     const std::string qid   = mic_qwen ? mic_asr_id : (peer_qwen ? eff_peer_id : std::string{});
     const std::string qpath = qid.empty() ? std::string{} : models_.path_for_id(qid);
-    const std::string wpath = mic_qwen ? std::string{} : models_.path_for_id(mic_asr_id);
-    const std::string ppath = (peer_qwen || share_w) ? std::string{} : models_.path_for_id(eff_peer_id);
+    const std::string wpath = (mic_qwen || mic_sherpa) ? std::string{} : models_.path_for_id(mic_asr_id);
+    const std::string ppath = (peer_qwen || peer_sherpa || share_w) ? std::string{} : models_.path_for_id(eff_peer_id);
+    const std::string spath_mic  = mic_sherpa ? models_.path_for_id(mic_asr_id) : std::string{};
+    const std::string spath_peer = (peer_sherpa && !share_s) ? models_.path_for_id(eff_peer_id) : std::string{};
 
-    // 1. Unload any unused or changing engines first so VRAM is freed before loading the new model(s).
+    // 1. Unload any unused or changing engines first so VRAM/RAM is freed before loading the new model(s).
     if (!mic_qwen && !peer_qwen) {
         qwen_asr_.unload_model();
     } else if (qwen_asr_.is_model_loaded() && qwen_asr_.loaded_model_path() != qpath) {
         qwen_asr_.unload_model();
     }
-    if (mic_qwen) {
+    if (mic_qwen || mic_sherpa) {
         whisper_.abort_partial();
         whisper_.unload_model();
     }
-    if (peer_qwen || share_w) {
+    if (peer_qwen || peer_sherpa || share_w) {
         peer_whisper_.abort_partial();
         peer_whisper_.unload_model();
     }
+    if (!mic_sherpa) {
+        mic_sherpa_.unload_model();
+    }
+    if (!peer_sherpa || share_s) {
+        peer_sherpa_.unload_model();
+    }
 
-    // 2. Load Mic Whisper/Parakeet first so the user's microphone comes online immediately (or stays 0ms-uninterrupted).
-    if (!mic_qwen) {
+    // 2. Load Mic Whisper/Parakeet or Sherpa-ONNX first so the user's microphone comes online immediately.
+    if (mic_sherpa) {
+        if (!spath_mic.empty() && models_.is_asr_runnable(mic_asr_id)) {
+            std::string err;
+            if (!mic_sherpa_.load_model(sherpa_dll, spath_mic, mic_asr_id, std::clamp(cpu_threads, 1, 4), &err)) {
+                last_err = err;
+            }
+        } else {
+            mic_sherpa_.unload_model();
+            core::log::warn("ASR", "Active Mic Sherpa-ONNX model ({}) or runtime not installed yet", mic_asr_id);
+        }
+        reload_cv_.notify_all();
+    } else if (!mic_qwen) {
         if (!wpath.empty() && models_.is_installed(mic_asr_id)) {
             if (whisper_.loaded_model_path() != wpath) { whisper_.abort_partial(); }
             std::string err;
@@ -491,8 +593,19 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
 
     if (stop_req_.load(std::memory_order_acquire)) { return; }
 
-    // 4. Load dedicated VRChat Peer Whisper/Kotoba engine if different from Mic.
-    if (!peer_qwen && !share_w) {
+    // 4. Load dedicated VRChat Peer Whisper/Kotoba or Sherpa-ONNX engine if different from Mic.
+    if (peer_sherpa && !share_s) {
+        if (!spath_peer.empty() && models_.is_asr_runnable(eff_peer_id)) {
+            std::string err;
+            if (!peer_sherpa_.load_model(sherpa_dll, spath_peer, eff_peer_id, std::clamp(cpu_threads, 1, 4), &err)) {
+                last_err = err;
+            }
+        } else {
+            peer_sherpa_.unload_model();
+            core::log::warn("ASR", "Active VRChat Sherpa-ONNX model ({}) or runtime not installed yet", eff_peer_id);
+        }
+        reload_cv_.notify_all();
+    } else if (!peer_qwen && !peer_sherpa && !share_w) {
         if (!ppath.empty() && models_.is_installed(eff_peer_id)) {
             if (peer_whisper_.loaded_model_path() != ppath) { peer_whisper_.abort_partial(); }
             std::string err;
@@ -512,17 +625,45 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
     }
 }
 
+void Coordinator::prewarm_local_llm_async()
+{
+    if (stop_req_.load(std::memory_order_acquire)) { return; }
+    if (!models_.is_installed(settings_.active_local_llm_id)) { return; }
+    if (!models_.is_installed("llama-runtime-vulkan") &&
+        !models_.is_installed("llama-runtime-cuda") &&
+        !models_.is_installed("llama-runtime-cuda13") &&
+        !models_.is_installed("llama-runtime-cpu")) {
+        return;
+    }
+    if (prewarm_busy_.exchange(true, std::memory_order_acq_rel)) { return; }
+
+    const core::Settings s_copy = settings_;
+    spawn_translate_worker([this, s_copy] {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::string err;
+        if (router_.prewarm_local(s_copy, &err)) {
+            core::log::info("LLM", "Pre-warmed local llama-server ({})", s_copy.active_local_llm_id);
+        } else if (!err.empty()) {
+            core::log::debug("LLM", "Local LLM pre-warm skipped: {}", err);
+        }
+        prewarm_busy_.store(false, std::memory_order_release);
+        push_wake();
+    });
+}
+
 void Coordinator::reload_env(std::string* status_msg)
 {
     env_ = core::load_env(env_.env_path);
-    core::log::info("ENV", "Reloaded .env from {} (DashScope={}, OpenCode={})",
+    core::log::info("ENV", "Reloaded .env from {} (DashScope={}, OpenCode={}, DeepL={})",
                     env_.env_path,
                     core::mask_secret(env_.dashscope_api_key),
-                    core::mask_secret(env_.opencode_api_key));
+                    core::mask_secret(env_.opencode_api_key),
+                    core::mask_secret(env_.deepl_api_key));
     if (status_msg) {
-        *status_msg = std::format("Reloaded .env (DashScope: {} · OpenCode: {})",
+        *status_msg = std::format("Reloaded .env (DashScope: {} · OpenCode: {} · DeepL: {})",
                                   core::mask_secret(env_.dashscope_api_key),
-                                  core::mask_secret(env_.opencode_api_key));
+                                  core::mask_secret(env_.opencode_api_key),
+                                  core::mask_secret(env_.deepl_api_key));
     }
     push_wake();
 }
@@ -571,6 +712,7 @@ void Coordinator::apply_audio_and_osc_settings()
     mic_vp.pre_roll_ms         = 350;
     mic_vp.partial_interval_ms = (settings_.perf_profile == 2) ? 450 : 750;
     mic_vp.emit_partials       = settings_.live_partial_preview;
+    mic_vp.adaptive_endpoint   = settings_.adaptive_endpoint;
 
     asr::VadParams peer_vp = mic_vp;
     peer_vp.threshold      = settings_.peer_vad_threshold;
@@ -585,7 +727,9 @@ void Coordinator::apply_audio_and_osc_settings()
             std::clamp(settings_.mic_noise_suppression, 0, 3)));
         mic_seg_.configure(mic_vp, {
             .evaluate_probs = [this, echo_guard_on, echo_boost](std::span<const float> s, std::vector<float>& probs) {
-                if (mic_vad_model_ && mic_vad_model_->is_loaded()) {
+                if (mic_ten_vad_ && mic_ten_vad_->is_loaded()) {
+                    (void)mic_ten_vad_->evaluate(s, probs);
+                } else if (mic_vad_model_ && mic_vad_model_->is_loaded()) {
                     (void)mic_vad_model_->evaluate(s, probs);
                 } else if (echo_guard_on) {
                     const std::size_t n_wins = s.size() / static_cast<std::size_t>(asr::VadSegmenter::k_window_size);
@@ -617,6 +761,7 @@ void Coordinator::apply_audio_and_osc_settings()
                 }
             },
             .reset_vad_state = [this] {
+                if (mic_ten_vad_) { mic_ten_vad_->reset_state(); }
                 if (mic_vad_model_) { mic_vad_model_->reset_state(); }
             },
             .on_speech_start = [this] {
@@ -639,9 +784,14 @@ void Coordinator::apply_audio_and_osc_settings()
         peer_speaking_atomic_.store(false, std::memory_order_release);
         peer_seg_.configure(peer_vp, {
             .evaluate_probs = [this](std::span<const float> s, std::vector<float>& probs) {
-                if (peer_vad_model_ && peer_vad_model_->is_loaded()) { (void)peer_vad_model_->evaluate(s, probs); }
+                if (peer_ten_vad_ && peer_ten_vad_->is_loaded()) {
+                    (void)peer_ten_vad_->evaluate(s, probs);
+                } else if (peer_vad_model_ && peer_vad_model_->is_loaded()) {
+                    (void)peer_vad_model_->evaluate(s, probs);
+                }
             },
             .reset_vad_state = [this] {
+                if (peer_ten_vad_) { peer_ten_vad_->reset_state(); }
                 if (peer_vad_model_) { peer_vad_model_->reset_state(); }
             },
             .on_speech_start = [this] {
@@ -704,6 +854,7 @@ void Coordinator::apply_audio_and_osc_settings()
             }
 
             const std::lock_guard lock{mic_vad_mu_};
+            const float prev_rms = last_mic_rms_.load(std::memory_order_relaxed);
             float eff_rms = muted_now ? 0.0f : rms;
             if (!muted_now) {
                 mic_ns_.process(samples, mic_ns_buf_);
@@ -712,26 +863,23 @@ void Coordinator::apply_audio_and_osc_settings()
                         eff_rms = audio::measure_levels(mic_ns_buf_).rms;
                     }
                     last_mic_rms_.store(eff_rms, std::memory_order_relaxed);
-                    {
-                        const std::lock_guard slock{state_mu_};
-                        snap_.mic_rms = eff_rms;
-                    }
                     mic_seg_.push_samples(mic_ns_buf_);
                 }
             } else {
                 last_mic_rms_.store(0.0f, std::memory_order_relaxed);
-                {
-                    const std::lock_guard slock{state_mu_};
-                    snap_.mic_rms = 0.0f;
-                }
                 if (mic_seg_.has_buffered_audio()) { mic_seg_.flush(); }
             }
-            push_wake();
+            // Throttle RMS-only UI wakes to ~16 Hz and skip waking while silent so D3D11/DWM stays idle during VRChat.
+            const std::int64_t now_ms  = steady_now_ms();
+            const std::int64_t last_wk = last_mic_rms_wake_ms_.load(std::memory_order_relaxed);
+            if ((eff_rms >= 0.002f || prev_rms >= 0.002f) && (now_ms - last_wk >= 60)) {
+                last_mic_rms_wake_ms_.store(now_ms, std::memory_order_relaxed);
+                push_wake();
+            }
         });
     } else {
         last_mic_rms_.store(0.0f, std::memory_order_relaxed);
-        const std::lock_guard lock{state_mu_};
-        snap_.mic_rms = 0.0f;
+        push_wake();
     }
 
     peer_cap_.stop();
@@ -746,30 +894,31 @@ void Coordinator::apply_audio_and_osc_settings()
         pc.gain                        = settings_.peer_gain;
         peer_cap_.start(pc, [this](std::span<const float> samples, float rms) {
             const std::lock_guard lock{peer_vad_mu_};
+            const float prev_rms = last_peer_rms_.load(std::memory_order_relaxed);
             peer_ns_.process(samples, peer_ns_buf_);
             const float eff_rms = (peer_ns_.level() != audio::NoiseSuppressionLevel::off && !peer_ns_buf_.empty())
                 ? audio::measure_levels(peer_ns_buf_).rms
                 : rms;
             last_peer_rms_.store(eff_rms, std::memory_order_relaxed);
-            {
-                const std::lock_guard slock{state_mu_};
-                snap_.peer_rms = eff_rms;
-            }
             if (!peer_ns_buf_.empty()) {
                 peer_seg_.push_samples(peer_ns_buf_);
             }
             const bool speaking = peer_seg_.is_speaking();
             peer_speaking_atomic_.store(speaking, std::memory_order_release);
+            const std::int64_t now_ms = steady_now_ms();
             if (speaking) {
-                last_peer_voice_ms_.store(steady_now_ms(), std::memory_order_release);
+                last_peer_voice_ms_.store(now_ms, std::memory_order_release);
             }
-            push_wake();
+            const std::int64_t last_wk = last_peer_rms_wake_ms_.load(std::memory_order_relaxed);
+            if ((eff_rms >= 0.002f || prev_rms >= 0.002f) && (now_ms - last_wk >= 60)) {
+                last_peer_rms_wake_ms_.store(now_ms, std::memory_order_relaxed);
+                push_wake();
+            }
         });
     } else {
         last_peer_rms_.store(0.0f, std::memory_order_relaxed);
         peer_speaking_atomic_.store(false, std::memory_order_release);
-        const std::lock_guard lock{state_mu_};
-        snap_.peer_rms = 0.0f;
+        push_wake();
     }
 }
 
@@ -810,12 +959,21 @@ void Coordinator::enqueue_asr(AsrJob job)
     const bool is_mic    = (job.dir == core::UtteranceDirection::outgoing);
     const bool use_q     = is_mic ? mic_uses_qwen_.load(std::memory_order_acquire)
                                   : peer_uses_qwen_.load(std::memory_order_acquire);
+    const bool use_s     = is_mic ? mic_uses_sherpa_.load(std::memory_order_acquire)
+                                  : peer_uses_sherpa_.load(std::memory_order_acquire);
     const bool reloading = asr_reload_busy_.load(std::memory_order_acquire) ||
-                           whisper_.is_loading() || peer_whisper_.is_loading() || qwen_asr_.is_loading();
+                           whisper_.is_loading() || peer_whisper_.is_loading() ||
+                           qwen_asr_.is_loading() || mic_sherpa_.is_loading() || peer_sherpa_.is_loading();
     if (use_q) {
         // Qwen3-ASR runs over HTTP to llama-server; skip speculative 550ms partials to keep finals snappy.
         if (job.is_partial) { return; }
         if (!qwen_asr_.is_model_loaded() && !reloading) { return; }
+    } else if (use_s) {
+        if (job.is_partial) { return; }
+        const bool s_ready = (is_mic || peer_shares_mic_sherpa_.load(std::memory_order_acquire))
+            ? mic_sherpa_.is_model_loaded()
+            : peer_sherpa_.is_model_loaded();
+        if (!s_ready && !reloading) { return; }
     } else if (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire)) {
         if (!whisper_.is_model_loaded() && (job.is_partial || !reloading)) { return; }
     } else {
@@ -826,7 +984,7 @@ void Coordinator::enqueue_asr(AsrJob job)
     AsrEnqueueOutcome outcome{};
     {
         const std::lock_guard lock{worker.mu};
-        if (!job.is_partial && !use_q) {
+        if (!job.is_partial && !use_q && !use_s) {
             if (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire)) {
                 whisper_.abort_partial();
             } else {
@@ -842,6 +1000,37 @@ void Coordinator::enqueue_asr(AsrJob job)
         core::log::warn("ASR", "{} ASR queue saturated; dropped oldest stale utterance", is_mic ? "Mic" : "VRChat");
     }
     worker.cv.notify_one();
+}
+
+void Coordinator::enqueue_translation(TranslateJob job)
+{
+    TranslateLane& lane = (job.dir == core::UtteranceDirection::outgoing) ? outgoing_tx_ : incoming_tx_;
+    {
+        const std::lock_guard lock{lane.mu};
+        // Bound queue to 6 pending utterances so a temporary API stall never builds a multi-minute backlog.
+        while (lane.queue.size() >= 6) {
+            lane.queue.pop_front();
+        }
+        lane.queue.push_back(std::move(job));
+    }
+    lane.cv.notify_one();
+}
+
+void Coordinator::translate_lane_loop(bool outgoing_lane)
+{
+    TranslateLane& lane = outgoing_lane ? outgoing_tx_ : incoming_tx_;
+    while (!stop_req_.load(std::memory_order_acquire)) {
+        TranslateJob job;
+        {
+            std::unique_lock lock{lane.mu};
+            lane.cv.wait(lock, [&] { return stop_req_.load(std::memory_order_acquire) || !lane.queue.empty(); });
+            if (stop_req_.load(std::memory_order_acquire)) { break; }
+            job = std::move(lane.queue.front());
+            lane.queue.pop_front();
+        }
+        translate_and_dispatch(job.dir, std::move(job.source_text), job.asr_ms, job.send_to_osc,
+                               std::move(job.source_lang_override));
+    }
 }
 
 void Coordinator::spawn_translate_worker(std::function<void()> fn)
@@ -915,6 +1104,13 @@ void Coordinator::asr_worker_loop(bool is_mic)
             const bool uq = is_mic ? mic_uses_qwen_.load(std::memory_order_acquire)
                                    : peer_uses_qwen_.load(std::memory_order_acquire);
             if (uq) { return qwen_asr_.is_model_loaded(); }
+            const bool us = is_mic ? mic_uses_sherpa_.load(std::memory_order_acquire)
+                                   : peer_uses_sherpa_.load(std::memory_order_acquire);
+            if (us) {
+                return (is_mic || peer_shares_mic_sherpa_.load(std::memory_order_acquire))
+                    ? mic_sherpa_.is_model_loaded()
+                    : peer_sherpa_.is_model_loaded();
+            }
             if (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire)) {
                 return whisper_.is_model_loaded();
             }
@@ -957,6 +1153,12 @@ void Coordinator::asr_worker_loop(bool is_mic)
             }
         }
 
+        // Optional GTCRN neural speech enhancement on finalized Mic utterances (<10 ms CPU):
+        // strips mechanical keyboard clicks, mouse clicks, and fan noise before ASR.
+        if (is_mic && !job.is_partial && settings_.gtcrn_mic_denoiser && mic_gtcrn_.is_loaded()) {
+            (void)mic_gtcrn_.denoise_inplace(job.samples_16k);
+        }
+
         asr::TranscribeRequest req{};
         req.samples_16k       = job.samples_16k;
         req.language          = auto_detect_peer ? std::string{"auto"} : std::string{lang_obj.code};
@@ -969,9 +1171,16 @@ void Coordinator::asr_worker_loop(bool is_mic)
         asr::TranscribeResult res;
         const bool            use_q = is_mic ? mic_uses_qwen_.load(std::memory_order_acquire)
                                              : peer_uses_qwen_.load(std::memory_order_acquire);
+        const bool            use_s = is_mic ? mic_uses_sherpa_.load(std::memory_order_acquire)
+                                             : peer_uses_sherpa_.load(std::memory_order_acquire);
         asr::WhisperEngine*   w_eng = nullptr;
         if (use_q) {
             res = qwen_asr_.transcribe(req);
+        } else if (use_s) {
+            asr::SherpaAsrEngine& s_eng = (is_mic || peer_shares_mic_sherpa_.load(std::memory_order_acquire))
+                ? mic_sherpa_
+                : peer_sherpa_;
+            res = s_eng.transcribe(req);
         } else {
             w_eng = (is_mic || peer_shares_mic_whisper_.load(std::memory_order_acquire))
                 ? &whisper_
@@ -1117,11 +1326,12 @@ void Coordinator::asr_worker_loop(bool is_mic)
         std::string src_override = (auto_detect_peer && !res.detected_language.empty())
             ? res.detected_language
             : std::string{};
-        spawn_translate_worker([this, dir = job.dir, txt = std::move(cleaned), ms = res.elapsed_ms,
-                                src_ovr = std::move(src_override)]() mutable {
-            translate_and_dispatch(dir, std::move(txt), ms,
-                                   dir == core::UtteranceDirection::outgoing_ru_to_ja,
-                                   std::move(src_ovr));
+        enqueue_translation(TranslateJob{
+            .dir                  = job.dir,
+            .source_text          = std::move(cleaned),
+            .asr_ms               = res.elapsed_ms,
+            .send_to_osc          = (job.dir == core::UtteranceDirection::outgoing_ru_to_ja),
+            .source_lang_override = std::move(src_override),
         });
     }
 }
@@ -1184,21 +1394,25 @@ void Coordinator::translate_and_dispatch(core::UtteranceDirection dir,
 
     const core::Glossary          g_snap = glossary_.snapshot();
     translate::TranslationRequest treq{dir, source_text, std::move(ctx_turns), std::move(source_lang_override)};
+    std::int64_t                  last_partial_wake_ms = 0;
     const auto                    tres = router_.translate(
         treq, settings_, env_, g_snap,
         [&](std::string_view partial) {
-            const auto        parsed  = translate::parse_translation_output(partial);
-            const std::string display = !parsed.translation.empty() ? parsed.translation : std::string{partial};
+            if (partial.empty()) { return; }
             {
                 const std::lock_guard lock{state_mu_};
                 for (auto& it : snap_.items) {
                     if (it.id == rec_id) {
-                        it.translated_text = display;
+                        it.translated_text.assign(partial);
                         break;
                     }
                 }
             }
-            push_wake();
+            const std::int64_t now_ms = steady_now_ms();
+            if (now_ms - last_partial_wake_ms >= 33) {
+                last_partial_wake_ms = now_ms;
+                push_wake();
+            }
         },
         &stop_req_);
 
@@ -1231,6 +1445,7 @@ void Coordinator::translate_and_dispatch(core::UtteranceDirection dir,
         if (tres.ok) {
             ++snap_.telemetry.translations_ok;
             snap_.telemetry.last_llm_ms   = tres.elapsed_ms;
+            snap_.telemetry.last_ttft_ms  = tres.ttft_ms;
             snap_.telemetry.last_total_ms = asr_ms + tres.elapsed_ms;
             push_metric_ring(snap_.telemetry.llm_history, static_cast<float>(tres.elapsed_ms));
             push_metric_ring(snap_.telemetry.total_history, static_cast<float>(asr_ms + tres.elapsed_ms));
@@ -1302,8 +1517,12 @@ void Coordinator::submit_manual_text(std::string text, bool send_raw_if_target)
     }
 
     const std::string normalized = core::normalize_asr_text(trimmed, settings_.my_language, glossary_.snapshot());
-    spawn_translate_worker([this, normalized] {
-        translate_and_dispatch(core::UtteranceDirection::outgoing, normalized, 0.0, true);
+    enqueue_translation(TranslateJob{
+        .dir                  = core::UtteranceDirection::outgoing,
+        .source_text          = normalized,
+        .asr_ms               = 0.0,
+        .send_to_osc          = true,
+        .source_lang_override = {},
     });
 }
 
@@ -1592,15 +1811,26 @@ bool Coordinator::delete_model_safely(std::string_view id, std::string* err_out)
     if (!target.empty() && qwen_asr_.loaded_model_path() == target) {
         qwen_asr_.unload_model();
     }
-    if (id == settings_.active_vad_id) {
+    if (!target.empty() && mic_sherpa_.loaded_model_path() == target) {
+        mic_sherpa_.unload_model();
+    }
+    if (!target.empty() && peer_sherpa_.loaded_model_path() == target) {
+        peer_sherpa_.unload_model();
+    }
+    if (id == "gtcrn-denoiser" || id == "sherpa-runtime") {
+        mic_gtcrn_.unload();
+    }
+    if (id == settings_.active_vad_id || id == "ten-vad" || id == "sherpa-runtime") {
         loaded_vad_path_.clear();
         {
             const std::lock_guard lock{mic_vad_mu_};
-            if (mic_vad_model_) { mic_vad_model_->unload(); }
+            if (id != "ten-vad" && id != "sherpa-runtime" && mic_vad_model_) { mic_vad_model_->unload(); }
+            if (mic_ten_vad_) { mic_ten_vad_->unload(); }
         }
         {
             const std::lock_guard lock{peer_vad_mu_};
-            if (peer_vad_model_) { peer_vad_model_->unload(); }
+            if (id != "ten-vad" && id != "sherpa-runtime" && peer_vad_model_) { peer_vad_model_->unload(); }
+            if (peer_ten_vad_) { peer_ten_vad_->unload(); }
         }
     }
     if (!target.empty() && router_.local_loaded_path() == target) {
@@ -1609,6 +1839,11 @@ bool Coordinator::delete_model_safely(std::string_view id, std::string* err_out)
     if (id.starts_with("llama-runtime")) {
         router_.stop_local();
         qwen_asr_.unload_model();
+    }
+    if (id == "sherpa-runtime") {
+        mic_sherpa_.unload_model();
+        peer_sherpa_.unload_model();
+        asr::unload_sherpa_runtime_dll();
     }
     const bool ok = models_.delete_installed(id, err_out);
     push_wake();
@@ -1623,6 +1858,8 @@ PipelineSnapshot Coordinator::snapshot() const
         s          = snap_;
         s.live_mem = cached_mem_;
     }
+    s.mic_rms               = last_mic_rms_.load(std::memory_order_relaxed);
+    s.peer_rms              = last_peer_rms_.load(std::memory_order_relaxed);
     s.vrchat_running        = vrchat_running_.load(std::memory_order_acquire);
     s.telemetry.cache_hits  = router_.cache_hits();
     s.telemetry.cache_size  = router_.cache_size();
@@ -1632,12 +1869,18 @@ PipelineSnapshot Coordinator::snapshot() const
     s.vrchat_muted          = vrchat_muted_.load(std::memory_order_acquire);
     const bool mic_q        = mic_uses_qwen_.load(std::memory_order_acquire);
     const bool peer_q       = peer_uses_qwen_.load(std::memory_order_acquire);
+    const bool mic_s        = mic_uses_sherpa_.load(std::memory_order_acquire);
+    const bool peer_s       = peer_uses_sherpa_.load(std::memory_order_acquire);
     const bool share_w      = peer_shares_mic_whisper_.load(std::memory_order_acquire);
-    s.mic_asr_loaded        = mic_q ? qwen_asr_.is_model_loaded() : whisper_.is_model_loaded();
+    const bool share_s      = peer_shares_mic_sherpa_.load(std::memory_order_acquire);
+    s.mic_asr_loaded        = mic_q ? qwen_asr_.is_model_loaded()
+                                    : (mic_s ? mic_sherpa_.is_model_loaded() : whisper_.is_model_loaded());
     s.peer_asr_loaded       = peer_q ? qwen_asr_.is_model_loaded()
-                                     : (share_w ? whisper_.is_model_loaded() : peer_whisper_.is_model_loaded());
+                                     : (peer_s ? (share_s ? mic_sherpa_.is_model_loaded() : peer_sherpa_.is_model_loaded())
+                                               : (share_w ? whisper_.is_model_loaded() : peer_whisper_.is_model_loaded()));
     s.whisper_loaded        = s.mic_asr_loaded || s.peer_asr_loaded;
     s.whisper_loading       = whisper_.is_loading() || peer_whisper_.is_loading() || qwen_asr_.is_loading() ||
+                              mic_sherpa_.is_loading() || peer_sherpa_.is_loading() ||
                               asr_reload_busy_.load(std::memory_order_acquire);
     s.local_llm_running     = const_cast<translate::TranslationRouter&>(router_).local_running();
     s.osc_recv_bound        = osc_.receiver_bound();
@@ -1649,14 +1892,18 @@ PipelineSnapshot Coordinator::snapshot() const
     s.active_downloads      = models_.active_downloads().size();
     s.mic_status            = mic_cap_.status_label();
     s.peer_status           = peer_cap_.status_label();
-    s.mic_asr_backend       = mic_q ? qwen_asr_.runtime_backend_label() : whisper_.runtime_backend_label();
+    s.mic_asr_backend       = mic_q ? qwen_asr_.runtime_backend_label()
+                                    : (mic_s ? mic_sherpa_.runtime_backend_label() : whisper_.runtime_backend_label());
     s.peer_asr_backend      = peer_q ? qwen_asr_.runtime_backend_label()
-                                     : (share_w ? whisper_.runtime_backend_label() : peer_whisper_.runtime_backend_label());
+                                     : (peer_s ? (share_s ? mic_sherpa_.runtime_backend_label() : peer_sherpa_.runtime_backend_label())
+                                               : (share_w ? whisper_.runtime_backend_label() : peer_whisper_.runtime_backend_label()));
     s.asr_backend_label     = s.mic_asr_loaded ? s.mic_asr_backend : s.peer_asr_backend;
+    s.gtcrn_loaded          = mic_gtcrn_.is_loaded();
     {
         const std::lock_guard lock{mic_vad_mu_};
-        s.silero_loaded = (mic_vad_model_ && mic_vad_model_->is_loaded());
-        s.mic_speaking  = mic_seg_.is_speaking();
+        s.ten_vad_loaded = (mic_ten_vad_ && mic_ten_vad_->is_loaded());
+        s.silero_loaded  = s.ten_vad_loaded || (mic_vad_model_ && mic_vad_model_->is_loaded());
+        s.mic_speaking   = mic_seg_.is_speaking();
     }
     {
         const std::lock_guard lock{peer_vad_mu_};

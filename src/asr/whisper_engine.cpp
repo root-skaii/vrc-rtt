@@ -663,6 +663,8 @@ TranscribeResult WhisperEngine::transcribe(int stream_slot, const TranscribeRequ
         parakeet_full_params pp = g_parakeet_api.full_default_params(PARAKEET_SAMPLING_GREEDY);
         pp.n_threads            = (std::max)(1, req.threads);
         pp.no_context           = true;
+        // Leave `pp.audio_ctx = 0` (exact utterance mel length): `parakeet.cpp`'s TDT decoder steps across all
+        // `T_enc` frames up to `audio_ctx/8`, so padding `audio_ctx` beyond actual speech causes trailing hallucinations.
 
         struct PkAbortState {
             std::atomic<bool>* flag;

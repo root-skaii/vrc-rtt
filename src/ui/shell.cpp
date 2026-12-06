@@ -45,6 +45,7 @@ void Shell::sync_env_buffers_from_config()
     env_custom_url_           = env_.openai_compat_base_url;
     env_custom_key_           = env_.openai_compat_api_key;
     env_custom_model_         = env_.openai_compat_model;
+    env_deepl_key_            = env_.deepl_api_key;
 }
 
 void Shell::apply_env_buffers_to_config()
@@ -59,6 +60,7 @@ void Shell::apply_env_buffers_to_config()
     env_.openai_compat_api_key  = std::string{core::text::trim(env_custom_key_)};
     env_.openai_compat_base_url = std::string{core::text::trim(env_custom_url_)};
     env_.openai_compat_model    = std::string{core::text::trim(env_custom_model_)};
+    env_.deepl_api_key          = std::string{core::text::trim(env_deepl_key_)};
 }
 
 void Shell::refresh_audio_devices()
@@ -212,6 +214,9 @@ void Shell::drain_finished_downloads()
     bool save_cfg   = false;
     for (const auto& fd : batch) {
         if (fd.kind == core::ModelKind::whisper_asr) {
+            if (fd.id.starts_with("sherpa-") && !models_.is_installed("sherpa-runtime")) {
+                continue; // Wait until Sherpa-ONNX Runtime is installed before activating
+            }
             const auto* entry = models_.find(fd.id);
             const bool  scoped        = entry && !entry->supported_lang.empty();
             const bool  supports_mic  = !entry || entry->supports_language(settings_.my_language);
@@ -239,9 +244,14 @@ void Shell::drain_finished_downloads()
             save_cfg   = true;
             reload_asr = true;
         } else if (fd.kind == core::ModelKind::silero_vad) {
+            if (fd.id == "ten-vad" && !models_.is_installed("sherpa-runtime")) {
+                continue; // Keep Silero active until Sherpa-ONNX Runtime is installed
+            }
             settings_.active_vad_id = fd.id;
             save_cfg                = true;
             reload_asr              = true;
+        } else if (fd.kind == core::ModelKind::audio_enhancer || fd.kind == core::ModelKind::sherpa_runtime) {
+            reload_asr = true;
         } else if (fd.kind == core::ModelKind::local_llm_gguf) {
             settings_.active_local_llm_id = fd.id;
             save_cfg                      = true;
@@ -252,7 +262,7 @@ void Shell::drain_finished_downloads()
         }
     }
     if (save_cfg) { (void)settings_.save(core::paths::settings_file()); }
-    if (reload_asr) { coord_.reload_asr_models(); }
+    if (reload_asr) { coord_.reload_asr_models(true); }
 }
 
 void Shell::init_gpu_assets(strata::d3d11_renderer& renderer)

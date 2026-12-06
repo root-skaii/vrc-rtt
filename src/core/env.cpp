@@ -95,6 +95,7 @@ EnvConfig load_env(std::string_view explicit_path)
     cfg.openai_compat_base_url = pick("OPENAI_COMPAT_BASE_URL");
     cfg.openai_compat_api_key  = pick("OPENAI_COMPAT_API_KEY");
     cfg.openai_compat_model    = pick("OPENAI_COMPAT_MODEL");
+    cfg.deepl_api_key          = pick("DEEPL_API_KEY");
     return cfg;
 }
 
@@ -117,6 +118,9 @@ bool save_env_keys(std::string_view path, const EnvConfig& cfg)
         out += "OPENAI_COMPAT_BASE_URL=" + cfg.openai_compat_base_url + "\n";
         out += "OPENAI_COMPAT_API_KEY=" + cfg.openai_compat_api_key + "\n";
         out += "OPENAI_COMPAT_MODEL=" + cfg.openai_compat_model + "\n";
+    }
+    if (!cfg.deepl_api_key.empty()) {
+        out += "DEEPL_API_KEY=" + cfg.deepl_api_key + "\n";
     }
 
     FILE* f = nullptr;

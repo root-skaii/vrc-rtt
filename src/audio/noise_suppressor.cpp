@@ -8,45 +8,67 @@ namespace vrctt::audio {
 
 namespace {
 
-// In-place radix-2 Cooley-Tukey FFT for N = 256 (power of 2).
+struct Fft256Tables {
+    static constexpr std::size_t N = NoiseSuppressor::k_fft_size;
+    std::array<std::uint8_t, N>     bit_rev{};
+    std::array<float, N / 2>        cos_fwd{};
+    std::array<float, N / 2>        sin_fwd{};
+
+    Fft256Tables() noexcept
+    {
+        for (std::size_t i = 0, j = 0; i < N; ++i) {
+            bit_rev[i] = static_cast<std::uint8_t>(j);
+            std::size_t bit = N >> 1;
+            for (; j & bit; bit >>= 1) { j ^= bit; }
+            j ^= bit;
+        }
+        for (std::size_t k = 0; k < N / 2; ++k) {
+            const float angle = (-2.0f * std::numbers::pi_v<float>) * static_cast<float>(k) / static_cast<float>(N);
+            cos_fwd[k]        = std::cos(angle);
+            sin_fwd[k]        = std::sin(angle);
+        }
+    }
+};
+
+const Fft256Tables& fft_tables() noexcept
+{
+    static const Fft256Tables tbl;
+    return tbl;
+}
+
+// In-place radix-2 Cooley-Tukey FFT for N = 256 using precomputed bit-reversal and twiddle tables.
 void fft_256(std::array<float, NoiseSuppressor::k_fft_size>& re,
              std::array<float, NoiseSuppressor::k_fft_size>& im,
              bool inverse) noexcept
 {
-    constexpr std::size_t N = NoiseSuppressor::k_fft_size;
+    constexpr std::size_t N   = NoiseSuppressor::k_fft_size;
+    const auto&           tbl = fft_tables();
 
-    // Bit-reversal permutation
-    for (std::size_t i = 1, j = 0; i < N; ++i) {
-        std::size_t bit = N >> 1;
-        for (; j & bit; bit >>= 1) { j ^= bit; }
-        j ^= bit;
+    for (std::size_t i = 1; i < N; ++i) {
+        const std::size_t j = tbl.bit_rev[i];
         if (i < j) {
             std::swap(re[i], re[j]);
             std::swap(im[i], im[j]);
         }
     }
 
-    const float sign = inverse ? 1.0f : -1.0f;
+    const float sin_sign = inverse ? -1.0f : 1.0f;
     for (std::size_t len = 2; len <= N; len <<= 1) {
-        const float angle = sign * (2.0f * std::numbers::pi_v<float>) / static_cast<float>(len);
-        const float wlen_r = std::cos(angle);
-        const float wlen_i = std::sin(angle);
         const std::size_t half = len >> 1;
+        const std::size_t step = N / len;
         for (std::size_t i = 0; i < N; i += len) {
-            float wr = 1.0f;
-            float wi = 0.0f;
             for (std::size_t j = 0; j < half; ++j) {
-                const std::size_t u = i + j;
-                const std::size_t v = u + half;
-                const float vr = re[v] * wr - im[v] * wi;
-                const float vi = re[v] * wi + im[v] * wr;
+                const std::size_t tw = j * step;
+                const float       wr = tbl.cos_fwd[tw];
+                const float       wi = tbl.sin_fwd[tw] * sin_sign;
+                const std::size_t u  = i + j;
+                const std::size_t v  = u + half;
+                const float       vr = re[v] * wr - im[v] * wi;
+                const float       vi = re[v] * wi + im[v] * wr;
                 re[v] = re[u] - vr;
                 im[v] = im[u] - vi;
                 re[u] += vr;
                 im[u] += vi;
-                const float next_wr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = next_wr;
             }
         }
     }

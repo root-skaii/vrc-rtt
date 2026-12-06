@@ -122,6 +122,11 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                     if (ui.segmented("##mic_ns", {"Off", "HPF 85Hz", "Standard", "Strong"}, settings_.mic_noise_suppression)) {
                         commit_mic = true;
                     }
+                    if (ui.toggle("GTCRN Neural Mic Denoiser (optional heavy denoiser for noisy mics; adds ~0.09x RTF CPU)",
+                                  settings_.gtcrn_mic_denoiser)) {
+                        (void)settings_.save(core::paths::settings_file());
+                        coord_.reload_asr_models(false);
+                    }
                     if (ui.toggle("Echo Guard (blocks VRChat audio from bleeding into your mic)",
                                   settings_.echo_guard_enabled)) {
                         commit_mic = true;
@@ -235,7 +240,7 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                         reload_asr  = true;
                     }
 
-                    if (ui.toggle("Dynamic Speech Window (trims silence padding for faster recognition)",
+                    if (ui.toggle("Dynamic Speech Window (optional ~2x faster on CPU; may repeat on short Whisper clips)",
                                   settings_.whisper_dynamic_ctx)) {
                         save_perf = true;
                     }
@@ -249,7 +254,7 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                         settings_.whisper_beam_size = beam_idx + 1;
                         save_perf                   = true;
                     }
-                    if (ui.toggle("Rolling Speech Context (uses recent words to improve accuracy)",
+                    if (ui.toggle("Rolling Speech Context (optional topic priming; may skip repeated opening phrases)",
                                   settings_.asr_rolling_context)) {
                         save_perf = true;
                     }
@@ -330,6 +335,10 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                         (void)ui.slider("VRChat Pause Patience (ms · bridges voice dropouts)",
                                         settings_.peer_vad_min_silence_ms, 180, 1500);
                         commit_pause |= ui.item_deactivated_after_edit();
+                        if (ui.toggle("Adaptive Fast Endpointing (optional ~30% faster on <1.8s replies; may split brief pauses)",
+                                      settings_.adaptive_endpoint)) {
+                            commit_pause = true;
+                        }
                         if (commit_pause) {
                             (void)settings_.save(core::paths::settings_file());
                             coord_.apply_audio_and_osc_settings();

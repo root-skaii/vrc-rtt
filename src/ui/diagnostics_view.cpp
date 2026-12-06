@@ -43,7 +43,11 @@ void Shell::draw_diagnostics_view(Painter& p, const pipeline::PipelineSnapshot& 
         if (auto c = p.card("Translation Latency", glyph::translate)) {
             {
                 auto tf = ui.with_font(fonts_.title);
-                ui.textf("{:.0f} ms", snap.telemetry.last_llm_ms);
+                if (snap.telemetry.last_ttft_ms > 0.0 && snap.telemetry.last_llm_ms > 0.0) {
+                    ui.textf("{:.0f} ms (TTFT {:.0f})", snap.telemetry.last_llm_ms, snap.telemetry.last_ttft_ms);
+                } else {
+                    ui.textf("{:.0f} ms", snap.telemetry.last_llm_ms);
+                }
             }
             {
                 auto cf = ui.with_font(fonts_.caption);
@@ -133,7 +137,7 @@ void Shell::draw_diagnostics_view(Painter& p, const pipeline::PipelineSnapshot& 
                     const std::string bundle = std::format(
                         "=== VRC-RTT Debug Bundle ===\n"
                         "OS: {} (Build {})\nGPU: {} ({} MB, Vulkan={})\nCPU: {} threads (AVX2={})\n"
-                        "Whisper: {} (loaded={}, gpu={}, silero={})\n"
+                        "Whisper: {} (loaded={}, gpu={}, vad={}, ten_vad={}, gtcrn={})\n"
                         "Provider: {} | Fallback: {} | Languages: {} -> {}\n"
                         "DashScope key: {} (region={}, mt={}, chat={})\n"
                         "OpenCode key: {} | Model: {}\n"
@@ -141,7 +145,8 @@ void Shell::draw_diagnostics_view(Painter& p, const pipeline::PipelineSnapshot& 
                         "=== Recent Logs ===\n{}",
                         sys.os_version, sys.os_build, sys.gpu_name, sys.gpu_vram_mb, sys.has_vulkan,
                         sys.cpu_threads, sys.has_avx2,
-                        settings_.active_whisper_id, snap.whisper_loaded, settings_.whisper_use_gpu, snap.silero_loaded,
+                        settings_.active_whisper_id, snap.whisper_loaded, settings_.whisper_use_gpu,
+                        snap.silero_loaded, snap.ten_vad_loaded, snap.gtcrn_loaded,
                         core::provider_display_name(settings_.primary_provider),
                         core::fallback_display_name(settings_.fallback_provider),
                         settings_.my_language, settings_.target_language,

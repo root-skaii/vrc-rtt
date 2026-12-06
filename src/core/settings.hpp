@@ -50,7 +50,8 @@ enum class TranslatorProvider : std::uint8_t {
     dashscope_qwen    = 2, // Alibaba DashScope Qwen Chat (qwen-flash / turbo / plus)
     google_free       = 3, // Google Translate Free (zero API key)
     local_llm         = 4, // Local llama-server GGUF
-    custom_openai     = 5, // Custom OpenAI-Compatible (Groq, Gemini, OpenRouter, Ollama, LM Studio)
+    custom_openai     = 5, // Custom OpenAI-Compatible (Cerebras, Groq, Gemini, OpenRouter, Ollama, LM Studio)
+    deepl             = 6, // Official DeepL REST API v2 (Free :fx or Pro)
 };
 
 enum class FallbackProvider : std::uint8_t {
@@ -112,7 +113,7 @@ struct Settings {
     strata::key_chord ptt_chord{strata::key::v, false, false, false};
     float          mic_gain{1.0f};
     float          peer_gain{1.2f};
-    int            mic_noise_suppression{2};  // 0=Off, 1=HPF 85Hz, 2=Standard, 3=Strong
+    int            mic_noise_suppression{1};  // 0=Off, 1=HPF 85Hz, 2=Standard, 3=Strong
     int            peer_noise_suppression{0}; // 0=Off, 1=HPF 85Hz, 2=Standard, 3=Strong
     float          vad_threshold{0.48f};      // Mic Silero VAD threshold
     float          peer_vad_threshold{0.38f}; // VRChat Peer Silero VAD threshold (catches quieter distant avatars)
@@ -123,6 +124,8 @@ struct Settings {
     int            peer_vad_min_silence_ms{580}; // VRChat Peer pause patience (bridges internet lag dropouts)
     int            vad_min_speech_ms{180};
     int            vad_max_speech_ms{9500};
+    bool           adaptive_endpoint{false};  // Optional: ~30% shorter silence wait on <1.8s replies (may split 300ms pauses)
+    bool           gtcrn_mic_denoiser{false}; // Optional: neural GTCRN denoiser for noisy mics (~0.09x RTF CPU)
     bool           sync_vrchat_mute{true};
 
     // ASR (whisper.cpp / Qwen3-ASR - Mic and VRChat can use separate specialized models)
@@ -131,9 +134,9 @@ struct Settings {
     std::string active_vad_id{"silero-vad-v6"};
     bool        whisper_use_gpu{true};
     int         whisper_gpu_device{-1};     // -1 = Auto (default GPU), >= 0 = specific Vulkan GPU / iGPU index
-    bool        whisper_dynamic_ctx{true};  // Dynamically trims Whisper audio_ctx to utterance length (2-6x faster)
+    bool        whisper_dynamic_ctx{false}; // Optional: trims Whisper 30s audio_ctx (~1.9x faster, may repeat on short clips)
     int         whisper_beam_size{1};       // 1 = Fast Greedy (best for Turbo), 2-3 = Beam Search (full 24/32-layer models)
-    bool        asr_rolling_context{true};  // Feeds last ~120 chars of recent clean speech into Whisper initial_prompt
+    bool        asr_rolling_context{false}; // Optional: feeds recent speech into Whisper initial_prompt (may skip repeated openings)
     int         whisper_threads{4};
     bool        live_partial_preview{true};
     bool        pause_partials_in_vrchat{true}; // Pause speculative 550ms partials while VRChat.exe is running

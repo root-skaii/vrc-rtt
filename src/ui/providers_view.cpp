@@ -35,6 +35,7 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
 
     const bool local_rt_installed  = models_.is_installed("llama-runtime-vulkan") ||
                                      models_.is_installed("llama-runtime-cuda") ||
+                                     models_.is_installed("llama-runtime-cuda13") ||
                                      models_.is_installed("llama-runtime-cpu");
     const bool local_llm_installed = models_.is_installed(settings_.active_local_llm_id);
 
@@ -46,6 +47,9 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
     auto set_primary = [&](core::TranslatorProvider prov) {
         settings_.primary_provider = prov;
         (void)settings_.save(core::paths::settings_file());
+        if (prov == core::TranslatorProvider::local_llm) {
+            coord_.prewarm_local_llm_async();
+        }
         ui.toast("Translator Updated",
                  std::format("Active provider: {}", core::provider_display_name(prov)),
                  toast_kind::success, 2.2f);
@@ -107,6 +111,7 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 "Google Translate (Free, No Key)",
                 "Local GGUF (llama-server)",
                 "Custom OpenAI-Compatible",
+                "DeepL API (Free / Pro)",
             };
             static constexpr std::string_view k_fallback_labels[] = {
                 "None",
@@ -126,8 +131,11 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 }
                 ui.set_next_item_width(-1.0f);
                 if (ui.combo("##prov_primary", prov_idx, prov_items)) {
-                    settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 5));
+                    settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 6));
                     (void)settings_.save(core::paths::settings_file());
+                    if (settings_.primary_provider == core::TranslatorProvider::local_llm) {
+                        coord_.prewarm_local_llm_async();
+                    }
                 }
                 ui.row_next();
                 {
@@ -508,9 +516,13 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_dim("Quick Fill:");
                 }
-                if (ui.button("Cerebras", button_variant::subtle)) {
+                if (ui.button("Cerebras (8B)", button_variant::subtle)) {
                     env_custom_url_   = "https://api.cerebras.ai/v1";
                     env_custom_model_ = "llama3.1-8b";
+                }
+                if (ui.button("Cerebras (Qwen3)", button_variant::subtle)) {
+                    env_custom_url_   = "https://api.cerebras.ai/v1";
+                    env_custom_model_ = "qwen-3-32b";
                 }
                 if (ui.button("Groq (8B 14k)", button_variant::subtle)) {
                     env_custom_url_   = "https://api.groq.com/openai/v1";
@@ -609,6 +621,37 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
             if (!cu_models.error.empty()) {
                 auto cf = ui.with_font(fonts_.caption);
                 ui.text_wrapped_colored(pal.warning, std::format("/models: {}", cu_models.error));
+            }
+        }
+
+        // 7. DeepL REST API v2 (Free 500k chars/mo or Pro)
+        if (auto card = p.card("DeepL API (Free / Pro · Dedicated MT)", glyph::translate)) {
+            const bool dl_active  = (settings_.primary_provider == core::TranslatorProvider::deepl);
+            const bool dl_has_key = !core::text::trim(env_deepl_key_).empty();
+            const bool dl_is_free = core::text::trim(env_deepl_key_).ends_with(":fx") ||
+                                    core::text::trim(env_deepl_key_).ends_with(":FX");
+            draw_provider_header(
+                "dl", "dl_u",
+                dl_active ? "Active" : (dl_has_key ? (dl_is_free ? "Free Key Ready" : "Pro Key Ready") : "Needs Key"),
+                dl_active ? toast_kind::success : (dl_has_key ? toast_kind::info : toast_kind::warning),
+                dl_has_key ? (dl_is_free ? "api-free.deepl.com" : "api.deepl.com") : "500k chars/mo free tier",
+                "High-precision dedicated neural MT with native formality control & zero GPU usage (Free keys end in :fx).",
+                dl_active, "Use DeepL",
+                [&] { dispatch_test(core::TranslatorProvider::deepl); },
+                [&] {
+                    apply_env_buffers_to_config();
+                    set_primary(core::TranslatorProvider::deepl);
+                });
+
+            if (auto r = ui.row({col_weight(1.0f), col_fixed(136.0f)}, tokens::space_sm, valign::center)) {
+                ui.set_next_item_width(-1.0f);
+                (void)ui.input_text("##dl_key", env_deepl_key_, "Paste DeepL API key (Free ends with :fx)...",
+                                    input_flags::password | input_flags::reveal);
+                ui.row_next();
+                ui.set_next_item_align(halign::stretch);
+                if (ui.button("Get DeepL Key", button_variant::outline)) {
+                    open_external_url("https://www.deepl.com/en/your-account/keys");
+                }
             }
         }
     });

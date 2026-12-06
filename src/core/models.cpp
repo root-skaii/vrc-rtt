@@ -1,5 +1,6 @@
 #include "core/models.hpp"
 
+#include "core/archive.hpp"
 #include "core/json.hpp"
 #include "core/languages.hpp"
 #include "core/log.hpp"
@@ -15,52 +16,47 @@ namespace vrctt::core {
 
 namespace {
 
-bool extract_zip_hidden(std::string_view zip_path, std::string_view dest_dir)
+std::string resolve_github_asset_url(std::string_view repo_releases_api,
+                                     std::string_view prefix_opt,
+                                     std::string_view contains_opt,
+                                     std::string_view suffix_opt)
 {
-    (void)paths::ensure_dir(dest_dir);
-    // Built-in Windows 10/11 bsdtar handles zip extraction silently without PowerShell startup overhead.
-    const std::wstring cmd = std::format(L"tar.exe -xf \"{}\" -C \"{}\"",
-                                         text::widen(zip_path), text::widen(dest_dir));
-    std::wstring       mut = cmd;
-
-    STARTUPINFOW        si{};
-    si.cb          = sizeof(si);
-    si.dwFlags     = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    if (!::CreateProcessW(nullptr, mut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
-    ::WaitForSingleObject(pi.hProcess, 120000);
-    DWORD exit_code = 1;
-    ::GetExitCodeProcess(pi.hProcess, &exit_code);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-    return exit_code == 0;
-}
-
-std::string resolve_llama_asset_url(std::string_view prefix_opt, std::string_view suffix)
-{
-    const HttpResponse r = http_get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
-                                    "VRC-RTT-ModelManager/0.1", 12000);
+    const HttpResponse r = http_get(repo_releases_api, "VRC-RTT-ModelManager/0.1", 12000);
     if (!r.ok()) { return {}; }
     const auto j = Json::parse(r.body);
-    if (!j || !j->is_array()) { return {}; }
+    if (!j) { return {}; }
 
-    for (const auto& rel : *j->as_array()) {
+    auto scan_release = [&](const Json& rel) -> std::string {
         const auto* assets = rel.find("assets");
-        if (!assets || !assets->is_array()) { continue; }
+        if (!assets || !assets->is_array()) { return {}; }
         for (const auto& a : *assets->as_array()) {
             const auto* name = a.find("name");
             const auto* url  = a.find("browser_download_url");
             if (!name || !url) { continue; }
             const std::string_view sv = name->as_string();
-            if ((prefix_opt.empty() || sv.starts_with(prefix_opt)) && sv.find(suffix) != std::string_view::npos) {
-                return std::string{url->as_string()};
-            }
+            if (!prefix_opt.empty() && !sv.starts_with(prefix_opt)) { continue; }
+            if (!contains_opt.empty() && sv.find(contains_opt) == std::string_view::npos) { continue; }
+            if (!suffix_opt.empty() && !sv.ends_with(suffix_opt)) { continue; }
+            return std::string{url->as_string()};
         }
+        return {};
+    };
+
+    if (j->is_array()) {
+        for (const auto& rel : *j->as_array()) {
+            if (auto u = scan_release(rel); !u.empty()) { return u; }
+        }
+    } else if (j->is_object()) {
+        return scan_release(*j);
     }
     return {};
+}
+
+std::string resolve_llama_asset_url(std::string_view prefix_opt, std::string_view suffix)
+{
+    return resolve_github_asset_url(
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
+        prefix_opt, {}, suffix);
 }
 
 std::string resolve_special_url(std::string_view token)
@@ -72,12 +68,49 @@ std::string resolve_special_url(std::string_view token)
         return resolve_llama_asset_url("llama-", "win-cpu-x64.zip");
     }
     if (token == "github://ggml-org/llama.cpp/cuda") {
-        return resolve_llama_asset_url("llama-", "win-cuda-12.4-x64.zip");
+        if (auto u = resolve_llama_asset_url("llama-", "win-cuda-12.4-x64.zip"); !u.empty()) { return u; }
+        return resolve_github_asset_url("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
+                                        "llama-", "win-cuda-12.", "-x64.zip");
     }
     if (token == "github://ggml-org/llama.cpp/cudart") {
-        return resolve_llama_asset_url("cudart-llama-", "win-cuda-12.4-x64.zip");
+        if (auto u = resolve_llama_asset_url("cudart-llama-", "win-cuda-12.4-x64.zip"); !u.empty()) { return u; }
+        return resolve_github_asset_url("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
+                                        "cudart-llama-", "win-cuda-12.", "-x64.zip");
+    }
+    if (token == "github://ggml-org/llama.cpp/cuda13") {
+        return resolve_github_asset_url("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
+                                        "llama-", "win-cuda-13.", "-x64.zip");
+    }
+    if (token == "github://ggml-org/llama.cpp/cudart13") {
+        return resolve_github_asset_url("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
+                                        "cudart-llama-", "win-cuda-13.", "-x64.zip");
+    }
+    if (token == "github://k2-fsa/sherpa-onnx/win-x64-shared") {
+        // Prefer the lean `-no-tts-lib` bundle (~8 MB) containing just the C API + ONNX Runtime DLLs.
+        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
+                                              "sherpa-onnx-", "win-x64-shared-MT-Release-no-tts-lib", ".tar.bz2");
+            !u.empty()) {
+            return u;
+        }
+        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
+                                              "sherpa-onnx-", "win-x64-shared-MT-Release-lib", ".tar.bz2");
+            !u.empty()) {
+            return u;
+        }
+        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
+                                              "sherpa-onnx-", "win-x64-shared-MT-Release", ".tar.bz2");
+            !u.empty()) {
+            return u;
+        }
+        return resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
+                                        "sherpa-onnx-", "win-x64-shared-MD-Release-no-tts-lib", ".tar.bz2");
     }
     return std::string{token};
+}
+
+bool is_archive_file(std::string_view fn) noexcept
+{
+    return fn.ends_with(".tar.bz2") || fn.ends_with(".tar.gz") || fn.ends_with(".zip");
 }
 
 } // namespace
@@ -89,13 +122,37 @@ ModelManager::ModelManager()
             "silero-vad-v6",
             "Silero VAD v6.2.0",
             "REQUIRED (~864 KB)",
-            "Fast neural Voice Activity Detection to prevent silence hallucinations.",
+            "Fast neural Voice Activity Detection to prevent silence hallucinations (zero extra runtime).",
             ModelKind::silero_vad,
             "ggml-silero-v6.2.0.bin",
             "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
             {}, {},
             885098,
             true, true, true,
+        },
+        {
+            "ten-vad",
+            "TEN VAD (16 ms Low-Latency)",
+            "FASTER VAD (~324 KB)",
+            "Modern 16 ms neural VAD (~30-48% lower CPU & faster speech-end detection than Silero; requires Sherpa-ONNX runtime).",
+            ModelKind::silero_vad,
+            "ten-vad.onnx",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/ten-vad.onnx",
+            {}, {},
+            332211ULL,
+            false, false, false,
+        },
+        {
+            "gtcrn-denoiser",
+            "GTCRN Neural Speech Denoiser",
+            "NEURAL MIC (~523 KB)",
+            "Optional ~48K-param neural denoiser (~0.09x RTF CPU) for loud keyboard/fan mics (requires Sherpa-ONNX runtime).",
+            ModelKind::audio_enhancer,
+            "gtcrn_simple.onnx",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+            {}, {},
+            535638ULL,
+            false, false, false,
         },
         {
             "kotoba-whisper-v2.0-f16",
@@ -213,6 +270,84 @@ ModelManager::ModelManager()
             415611879ULL,
             true, false, false,
             "ru,en,de,fr,es,pt,it,pl,uk,nl,sv,fi,da,cs,hu,ro,el",
+        },
+        {
+            "sherpa-gigaam-v4-ru-en",
+            "GigaAM-v4 RU+EN Punctuated (ONNX INT8)",
+            "BEST CPU RU+EN (~159 MB)",
+            "Sber Zapformer RNN-T (5.99% RU WER + native EN code-switching & punctuation, 0 VRAM CPU via Sherpa-ONNX).",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28.tar.bz2",
+            {}, {},
+            166999918ULL,
+            false, false, false,
+            "ru,en",
+        },
+        {
+            "sherpa-gigaam-v3-ru",
+            "GigaAM-v3 Russian Punctuated (ONNX INT8)",
+            "PURE CPU RU (~162 MB)",
+            "Sber Conformer RNN-T dedicated Russian ASR with punctuation (strictly Cyrillic, 0 VRAM CPU via Sherpa-ONNX).",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
+            {}, {},
+            170197019ULL,
+            false, false, false,
+            "ru",
+        },
+        {
+            "sherpa-parakeet-ja-int8",
+            "Parakeet TDT-CTC 0.6B JA (ONNX INT8)",
+            "FAST CPU JA (~467 MB)",
+            "NVIDIA FastConformer Japanese specialist (0 VRAM CPU via Sherpa-ONNX runtime); zero silence hallucinations.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8.tar.bz2",
+            {}, {},
+            489389564ULL,
+            false, false, false,
+            "ja",
+        },
+        {
+            "sherpa-sensevoice-int8",
+            "SenseVoiceSmall CJK+EN (ONNX INT8)",
+            "ULTRA-FAST CJK (~155 MB)",
+            "Alibaba non-autoregressive ASR (JA/ZH/KO/EN, 0 VRAM CPU via Sherpa-ONNX); 10-17x faster than Whisper Small + BGM filtering.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            {}, {},
+            163002883ULL,
+            false, false, false,
+            "ja,zh,zh-tw,ko,en",
+        },
+        {
+            "sherpa-moonshine-ja",
+            "Moonshine v2 Base JA (ONNX INT8)",
+            "LIGHT CPU JA (~99 MB)",
+            "Useful Sensors variable-length Japanese CPU ASR (~99 MB via Sherpa-ONNX); fast short-utterance recognition with 0 VRAM.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-moonshine-base-ja-quantized-2026-02-27.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-ja-quantized-2026-02-27.tar.bz2",
+            {}, {},
+            104162109ULL,
+            false, false, false,
+            "ja",
+        },
+        {
+            "sherpa-moonshine-en",
+            "Moonshine v2 Base EN (ONNX INT8)",
+            "LIGHT CPU EN (~106 MB)",
+            "Useful Sensors variable-length English CPU ASR (~106 MB via Sherpa-ONNX); crisp short-utterance recognition with 0 VRAM.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2",
+            {}, {},
+            111266225ULL,
+            false, false, false,
+            "en",
         },
         {
             "qwen3-asr-0.6b-q8",
@@ -386,6 +521,19 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
+            "llama-runtime-cuda13",
+            "Local LLM Runtime (llama-server CUDA 13 - RTX 40/50)",
+            "NVIDIA CUDA 13 (~661 MB)",
+            "Latest NVIDIA CUDA 13 runtime + cuBLAS for modern RTX 40/50 drivers.",
+            ModelKind::llama_runtime,
+            "llama-runtime-cuda13-win-x64.zip",
+            "github://ggml-org/llama.cpp/cuda13",
+            "llama-cudart13-win-x64.zip",
+            "github://ggml-org/llama.cpp/cudart13",
+            661000000,
+            false, false, false,
+        },
+        {
             "llama-runtime-cpu",
             "Local LLM Runtime (llama-server CPU-only)",
             "CPU ENGINE (~25 MB)",
@@ -396,6 +544,18 @@ ModelManager::ModelManager()
             {}, {},
             25500000,
             true, false, false,
+        },
+        {
+            "sherpa-runtime",
+            "Sherpa-ONNX Audio Runtime (Windows x64)",
+            "MODERN AUDIO (~8 MB)",
+            "Optional ONNX runtime DLLs enabling TEN VAD (16 ms), GTCRN neural denoiser, SenseVoiceSmall, Parakeet JA & Moonshine v2.",
+            ModelKind::sherpa_runtime,
+            "sherpa-onnx-win-x64-shared.tar.bz2",
+            "github://k2-fsa/sherpa-onnx/win-x64-shared",
+            {}, {},
+            8307815ULL,
+            false, false, false,
         },
         {
             "plamo-3-translate-0.8b-q4",
@@ -483,6 +643,18 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
+            "gemma-4-e4b-it-q4",
+            "Gemma 4 E4B IT (Q4_0)",
+            "GEMMA 4 4B (~4.28 GB)",
+            "Google 2026 Gemma 4 E4B edge model; stronger conversational nuance, idioms & back-check across 140+ languages (8+ GB VRAM).",
+            ModelKind::local_llm_gguf,
+            "gemma-4-E4B-it-Q4_0.gguf",
+            "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf",
+            {}, {},
+            4590807392ULL,
+            false, false, false,
+        },
+        {
             "hymt3-7b-q4",
             "HY-MT3 7B (Q4_K_M)",
             "FLAGSHIP 102-LANG (~4.79 GB)",
@@ -492,6 +664,18 @@ ModelManager::ModelManager()
             "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf",
             {}, {},
             5145531232ULL,
+            false, false, false,
+        },
+        {
+            "hymt3-30b-a3b-q4",
+            "HY-MT3 30B-A3B MoE (Q4_K_M)",
+            "ULTRA MoE 3B-ACT (~18.2 GB)",
+            "Tencent 2026 flagship 102-language Mixture-of-Experts translator (only 3B active params per token! Best for 24 GB VRAM / 32 GB RAM).",
+            ModelKind::local_llm_gguf,
+            "Hy-MT3-30B-A3B-Q4_K_M.gguf",
+            "https://huggingface.co/tencent/Hy-MT3-30B-A3B-GGUF/resolve/main/Hy-MT3-30B-A3B-Q4_K_M.gguf",
+            {}, {},
+            19502694048ULL,
             false, false, false,
         },
         {
@@ -516,6 +700,18 @@ ModelManager::ModelManager()
             "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q8_0.gguf",
             {}, {},
             1908528288ULL,
+            false, false, false,
+        },
+        {
+            "qwen3.5-0.8b-q4",
+            "Qwen3.5 0.8B (Q4_K_M)",
+            "ULTRA-LIGHT CPU (~508 MB)",
+            "Alibaba 2026 tiny 0.8B multilingual chat model; sub-second 0-VRAM CPU translation across 100+ languages.",
+            ModelKind::local_llm_gguf,
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            {}, {},
+            532517120ULL,
             false, false, false,
         },
         {
@@ -660,6 +856,12 @@ std::string ModelManager::path_for(const ModelCatalogEntry& e) const
     if (e.kind == ModelKind::llama_runtime) {
         return llama_server_exe_path();
     }
+    if (e.kind == ModelKind::sherpa_runtime) {
+        return sherpa_dll_path();
+    }
+    if (e.kind == ModelKind::whisper_asr && is_archive_file(e.filename)) {
+        return paths::join(paths::models_dir(), e.id);
+    }
     return paths::join(paths::models_dir(), e.filename);
 }
 
@@ -682,11 +884,50 @@ std::string ModelManager::llama_server_exe_path() const
     return paths::join(paths::llama_runtime_dir(), "llama-server.exe");
 }
 
+std::string ModelManager::sherpa_dll_path() const
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::path{text::widen(paths::sherpa_runtime_dir())};
+    if (!std::filesystem::is_directory(root, ec)) { return {}; }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec)) { continue; }
+        const std::string fn = text::to_lower_ascii(text::narrow(entry.path().filename().wstring()));
+        if (fn == "sherpa-onnx-c-api.dll") {
+            return text::narrow(entry.path().wstring());
+        }
+    }
+    return {};
+}
+
 ModelManager::CachedInstallInfo ModelManager::probe_install_uncached(const ModelCatalogEntry& e) const
 {
     CachedInstallInfo info{};
     std::error_code   ec;
-    const auto        p = std::filesystem::path{text::widen(path_for(e))};
+    if (e.kind == ModelKind::sherpa_runtime) {
+        const std::string dll = sherpa_dll_path();
+        if (dll.empty()) { return info; }
+        info.installed = true;
+        const auto dir = std::filesystem::path{text::widen(paths::sherpa_runtime_dir())};
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec)) { info.size_bytes += entry.file_size(ec); }
+        }
+        return info;
+    }
+    if (e.kind == ModelKind::whisper_asr && is_archive_file(e.filename)) {
+        const auto dir = std::filesystem::path{text::widen(path_for(e))};
+        if (!std::filesystem::is_directory(dir, ec)) { return info; }
+        bool has_model = false;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) { continue; }
+            info.size_bytes += entry.file_size(ec);
+            const std::string fn = text::to_lower_ascii(text::narrow(entry.path().filename().wstring()));
+            if (fn.ends_with(".onnx") || fn.ends_with(".ort")) { has_model = true; }
+        }
+        info.installed = has_model;
+        return info;
+    }
+
+    const auto p = std::filesystem::path{text::widen(path_for(e))};
     if (!(std::filesystem::is_regular_file(p, ec) && std::filesystem::file_size(p, ec) > 0)) {
         return info;
     }
@@ -755,7 +996,11 @@ bool ModelManager::is_asr_runnable(std::string_view id) const
     if (id.starts_with("qwen3-asr-")) {
         return is_installed("llama-runtime-vulkan") ||
                is_installed("llama-runtime-cuda") ||
+               is_installed("llama-runtime-cuda13") ||
                is_installed("llama-runtime-cpu");
+    }
+    if (id.starts_with("sherpa-")) {
+        return is_installed("sherpa-runtime");
     }
     return true;
 }
@@ -901,7 +1146,10 @@ bool ModelManager::start_download(std::string_view id,
             return;
         }
 
-        const std::string dest_path = (copy.kind == ModelKind::llama_runtime)
+        const bool is_archive_model = (copy.kind == ModelKind::llama_runtime ||
+                                       copy.kind == ModelKind::sherpa_runtime ||
+                                       (copy.kind == ModelKind::whisper_asr && is_archive_file(copy.filename)));
+        const std::string dest_path = is_archive_model
             ? paths::join(paths::models_dir(), copy.filename)
             : path_for(copy);
         const std::string extra_dest = copy.extra_filename.empty()
@@ -942,7 +1190,7 @@ bool ModelManager::start_download(std::string_view id,
         if (dr.cancelled) {
             std::error_code ec;
             if (!extra_dest.empty()) { std::filesystem::remove(text::widen(extra_dest), ec); }
-            if (copy.kind == ModelKind::llama_runtime) { std::filesystem::remove(text::widen(dest_path), ec); }
+            if (is_archive_model) { std::filesystem::remove(text::widen(dest_path), ec); }
             {
                 const std::lock_guard lock{mu_};
                 task->snap.state = DownloadState::cancelled;
@@ -969,23 +1217,28 @@ bool ModelManager::start_download(std::string_view id,
             return;
         }
 
-        if (copy.kind == ModelKind::llama_runtime) {
+        if (is_archive_model) {
             {
                 const std::lock_guard lock{mu_};
                 task->snap.state = DownloadState::extracting;
             }
             if (on_wake) { on_wake(); }
 
-            std::error_code ec;
-            std::filesystem::remove_all(text::widen(paths::llama_runtime_dir()), ec);
-            bool extracted = extract_zip_hidden(dest_path, paths::llama_runtime_dir());
+            std::error_code   ec;
+            const std::string extract_dir = (copy.kind == ModelKind::llama_runtime)
+                ? paths::llama_runtime_dir()
+                : ((copy.kind == ModelKind::sherpa_runtime) ? paths::sherpa_runtime_dir()
+                                                            : paths::join(paths::models_dir(), copy.id));
+            std::filesystem::remove_all(text::widen(extract_dir), ec);
+            std::string extract_err;
+            bool        extracted = extract_archive(dest_path, extract_dir, &extract_err);
             if (extracted && !extra_dest.empty()) {
-                extracted = extract_zip_hidden(extra_dest, paths::llama_runtime_dir());
+                extracted = extract_archive(extra_dest, extract_dir, &extract_err);
             }
             std::filesystem::remove(text::widen(dest_path), ec);
             if (!extra_dest.empty()) { std::filesystem::remove(text::widen(extra_dest), ec); }
 
-            if (extracted) {
+            if (extracted && copy.kind == ModelKind::llama_runtime) {
                 FILE* vf = nullptr;
                 _wfopen_s(&vf, text::widen(paths::join(paths::llama_runtime_dir(), "variant.txt")).c_str(), L"wb");
                 if (vf != nullptr) {
@@ -996,12 +1249,15 @@ bool ModelManager::start_download(std::string_view id,
 
             refresh_install_cache();
             if (!extracted || !is_installed(copy.id)) {
+                const std::string detail = !extract_err.empty()
+                    ? ("Failed to extract archive: " + extract_err)
+                    : "Archive extracted, but expected model/runtime files were not found";
                 {
                     const std::lock_guard lock{mu_};
                     task->snap.state = DownloadState::failed;
-                    task->snap.error = "Failed to extract llama-server runtime";
+                    task->snap.error = detail;
                 }
-                log::error("MODELS", "Extraction failed for {}", copy.name);
+                log::error("MODELS", "Extraction failed for {}: {}", copy.name, detail);
                 if (on_finished) { on_finished(copy.id, false); }
                 if (on_wake) { on_wake(); }
                 return;
@@ -1082,6 +1338,11 @@ bool ModelManager::delete_installed(std::string_view id, std::string* err_out)
     std::error_code ec;
     if (e->kind == ModelKind::llama_runtime) {
         std::filesystem::remove_all(text::widen(paths::llama_runtime_dir()), ec);
+    } else if (e->kind == ModelKind::sherpa_runtime) {
+        std::filesystem::remove_all(text::widen(paths::sherpa_runtime_dir()), ec);
+    } else if (e->kind == ModelKind::whisper_asr && is_archive_file(e->filename)) {
+        std::filesystem::remove_all(text::widen(path_for(*e)), ec);
+        std::filesystem::remove(text::widen(paths::join(paths::models_dir(), e->filename + ".tmp")), ec);
     } else {
         const auto p = std::filesystem::path{text::widen(path_for(*e))};
         std::filesystem::remove(p, ec);

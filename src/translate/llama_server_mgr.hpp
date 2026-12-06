@@ -19,7 +19,7 @@ struct LlamaLaunchOptions {
     int  context_size{1024};      // 1024 (low VRAM) .. 2048
     bool low_priority{true};      // BELOW_NORMAL_PRIORITY_CLASS + --poll 0
     bool reserve_vrchat_cores{true};
-    bool low_lag_microbatch{true}; // -b 256 -ub 128 + -fa on -ctk q8_0 -ctv q8_0 -np 1
+    bool low_lag_microbatch{true}; // -ctk q8_0 -ctv q8_0 -b 256 -ub 128 (vs -b 512 -ub 256 in Max Speed)
 };
 
 // Pure testable builder for `llama-server.exe` command-line arguments.

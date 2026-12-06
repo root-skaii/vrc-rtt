@@ -139,6 +139,7 @@ private:
     std::string env_custom_key_;
     std::string env_custom_model_;
     int         custom_fetched_idx_{0};
+    std::string env_deepl_key_;
     std::string provider_test_input_;
     std::string api_test_status_;
 

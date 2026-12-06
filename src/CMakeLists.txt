@@ -1,4 +1,19 @@
+add_library(vrc_rtt_bzip2 STATIC
+    core/bzip2/blocksort.c
+    core/bzip2/bzlib.c
+    core/bzip2/compress.c
+    core/bzip2/crctable.c
+    core/bzip2/decompress.c
+    core/bzip2/huffman.c
+    core/bzip2/randtable.c
+)
+target_compile_definitions(vrc_rtt_bzip2 PRIVATE BZ_NO_STDIO _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(vrc_rtt_bzip2 PRIVATE /w)
+endif()
+
 set(VRCRTT_CORE_SOURCES
+    core/archive.cpp
     core/crash.cpp
     core/env.cpp
     core/glossary.cpp
@@ -18,10 +33,12 @@ set(VRCRTT_CORE_SOURCES
     audio/wasapi_capture.cpp
     asr/hallucination_filter.cpp
     asr/qwen_asr_engine.cpp
+    asr/sherpa_engine.cpp
     asr/vad_segmenter.cpp
     asr/whisper_engine.cpp
     platform/job_object.cpp
     platform/screen_bounds.cpp
+    translate/deepl_translator.cpp
     translate/google_translator.cpp
     translate/llama_server_mgr.cpp
     translate/openai_translator.cpp
@@ -62,6 +79,7 @@ target_include_directories(vrc-rtt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vrc-rtt PRIVATE
     strata::strata
     vrc_rtt_options
+    vrc_rtt_bzip2
     d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
     shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
@@ -85,6 +103,7 @@ target_include_directories(vrc_rtt_selftest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(vrc_rtt_selftest PRIVATE
     strata::strata
     vrc_rtt_options
+    vrc_rtt_bzip2
     shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
 if(VRCRTT_BUILD_WHISPER)
@@ -103,6 +122,7 @@ target_include_directories(vrc_rtt_ui_lint PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 target_link_libraries(vrc_rtt_ui_lint PRIVATE
     strata::strata
     vrc_rtt_options
+    vrc_rtt_bzip2
     d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
     shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
@@ -121,6 +141,7 @@ target_include_directories(vrc_rtt_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vrc_rtt_bench PRIVATE
     strata::strata
     vrc_rtt_options
+    vrc_rtt_bzip2
     shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
 if(VRCRTT_BUILD_WHISPER)

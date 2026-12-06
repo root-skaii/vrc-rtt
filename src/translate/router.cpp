@@ -1,8 +1,10 @@
 #include "translate/router.hpp"
 
+#include "core/http_client.hpp"
 #include "core/json.hpp"
 #include "core/log.hpp"
 #include "core/text.hpp"
+#include "translate/deepl_translator.hpp"
 #include "translate/google_translator.hpp"
 
 #include <algorithm>
@@ -41,6 +43,7 @@ std::string active_model_id_for_cache(core::TranslatorProvider prov,
     case core::TranslatorProvider::google_free:       return "gtx";
     case core::TranslatorProvider::local_llm:         return settings.active_local_llm_id;
     case core::TranslatorProvider::custom_openai:     return env.openai_compat_model;
+    case core::TranslatorProvider::deepl:             return "deepl-v2";
     }
     return {};
 }
@@ -150,6 +153,48 @@ std::size_t ShortPhraseCache::size() const
     return lru_.size();
 }
 
+bool TranslationRouter::prewarm_local(const core::Settings& settings, std::string* err_out)
+{
+    const std::string exe  = models_.llama_server_exe_path();
+    const std::string gguf = models_.path_for_id(settings.active_local_llm_id);
+    if (exe.empty() || gguf.empty()) { return false; }
+
+    LlamaLaunchOptions lopts{};
+    lopts.port                 = settings.local_llm_port;
+    lopts.use_gpu              = settings.local_llm_gpu;
+    lopts.gpu_layers           = settings.local_llm_gpu_layers;
+    lopts.gpu_device           = settings.local_llm_gpu_device;
+    lopts.cpu_threads          = settings.local_llm_threads;
+    lopts.context_size         = (settings.perf_profile == 1) ? 1024 : 2048;
+    lopts.low_priority         = settings.low_priority_ai;
+    lopts.reserve_vrchat_cores = settings.reserve_vrchat_cores;
+    lopts.low_lag_microbatch   = (settings.perf_profile != 2);
+
+    const bool was_running = llama_.is_running() && llama_.loaded_model_path() == gguf;
+    if (!llama_.ensure_running(exe, gguf, lopts, err_out)) {
+        return false;
+    }
+    if (!was_running && lopts.use_gpu) {
+        // Trigger a tiny 1-token decode so Vulkan pipelines compile in the background instead of stalling sentence #1.
+        core::Json msgs = core::Json::array();
+        {
+            core::Json u = core::Json::object();
+            u.set("role", "user");
+            u.set("content", "Hi");
+            msgs.push(std::move(u));
+        }
+        core::Json payload = core::Json::object();
+        payload.set("model", "local");
+        payload.set("messages", std::move(msgs));
+        payload.set("max_tokens", 1);
+        payload.set("temperature", 0.0);
+        payload.set("stream", false);
+        (void)core::http_post_json(llama_.endpoint_url() + "/chat/completions", payload.dump(false), {}, 15000);
+        llama_.touch_activity();
+    }
+    return true;
+}
+
 TranslationResult TranslationRouter::try_local(
     const TranslationRequest&                       req,
     const core::Settings&                           settings,
@@ -194,7 +239,8 @@ TranslationResult TranslationRouter::try_local(
                               settings.active_local_llm_id.starts_with("hymt3-");
     ep.try_disable_thinking = ep.llama_no_think;
     ep.compact_prompt       = !ep.plamo3_format && !ep.hymt15_format &&
-                              (settings.active_local_llm_id.find("1.8b") != std::string::npos ||
+                              (settings.active_local_llm_id.find("0.8b") != std::string::npos ||
+                               settings.active_local_llm_id.find("1.8b") != std::string::npos ||
                                settings.active_local_llm_id.find("-2b-") != std::string::npos ||
                                settings.active_local_llm_id.starts_with("tiny-aya-"));
 
@@ -213,6 +259,9 @@ TranslationResult TranslationRouter::translate_with_provider(
     switch (provider) {
     case core::TranslatorProvider::google_free:
         return run_google_free_translation(req, settings, cancel_flag);
+
+    case core::TranslatorProvider::deepl:
+        return run_deepl_translation(req, settings, env.deepl_api_key, cancel_flag);
 
     case core::TranslatorProvider::local_llm:
         return try_local(req, settings, glossary, on_partial_text, cancel_flag);

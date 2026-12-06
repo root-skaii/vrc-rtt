@@ -180,6 +180,19 @@ GlossaryEntry default_vrchat_asr_rule()
     };
 }
 
+GlossaryEntry default_vr_asr_rule()
+{
+    return {
+        "ru",
+        "",
+        "виар, ви ар, виаре, виаром, виара, виару",
+        "VR",
+        false,
+        true,
+        true,
+    };
+}
+
 } // namespace
 
 std::string_view GlossaryEntry::primary_source() const noexcept
@@ -313,6 +326,7 @@ Glossary Glossary::defaults()
     Glossary g;
     g.entries = {
         default_vrchat_asr_rule(),
+        default_vr_asr_rule(),
         {"ru", "",   "фулл трек, фул трек, фултрек, фулл-трек", "фуллтрек", false, true, true},
         {"ru", "ja", "вайб",     "雰囲気",       false, false, true},
         {"ru", "ja", "мут",      "ミュート",     false, false, true},

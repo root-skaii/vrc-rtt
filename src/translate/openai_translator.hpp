@@ -37,6 +37,7 @@ struct TranslationResult {
     std::string reading_or_check;
     std::string engine_used;
     double      elapsed_ms{};
+    double      ttft_ms{}; // Time to first streamed translation token (0 if non-streaming/cached)
     std::string error;
 };
 

@@ -54,7 +54,9 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
 
     const bool local_rt_installed  = models_.is_installed("llama-runtime-vulkan") ||
                                      models_.is_installed("llama-runtime-cuda") ||
+                                     models_.is_installed("llama-runtime-cuda13") ||
                                      models_.is_installed("llama-runtime-cpu");
+    const bool sherpa_rt_installed = models_.is_installed("sherpa-runtime");
     const bool local_llm_installed = models_.is_installed(settings_.active_local_llm_id);
 
     const auto& my_lang = core::find_language(settings_.my_language);
@@ -75,20 +77,25 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                 ? "Loading..."
                 : (snap.peer_asr_loaded ? snap.peer_asr_backend : "Not loaded");
 
+            const std::string_view vad_label = snap.ten_vad_loaded
+                ? "TEN VAD (16 ms)"
+                : (snap.silero_loaded ? "Silero VAD" : "Volume fallback");
+            const std::string_view dn_suffix = snap.gtcrn_loaded ? " · GTCRN On" : "";
+
             if (same_asr) {
                 ui.text_wrapped_colored(snap.mic_asr_loaded ? pal.success : pal.warning,
-                                        std::format("S2T ({} + {}): {}  [{}]  ·  VAD: {}",
+                                        std::format("S2T ({} + {}): {}  [{}]  ·  VAD: {}{}",
                                                     my_lang.short_code, tg_lang.short_code,
                                                     friendly_name(mic_asr_id), mic_state,
-                                                    snap.silero_loaded ? "Silero VAD" : "Volume fallback"));
+                                                    vad_label, dn_suffix));
             } else {
                 ui.text_wrapped_colored(snap.mic_asr_loaded ? pal.success : pal.warning,
                                         std::format("Mic S2T ({}): {}  [{}]",
                                                     my_lang.short_code, friendly_name(mic_asr_id), mic_state));
                 ui.text_wrapped_colored(snap.peer_asr_loaded ? pal.success : pal.warning,
-                                        std::format("VRChat S2T ({}): {}  [{}]  ·  VAD: {}",
+                                        std::format("VRChat S2T ({}): {}  [{}]  ·  VAD: {}{}",
                                                     tg_lang.short_code, friendly_name(peer_asr_id), peer_state,
-                                                    snap.silero_loaded ? "Silero VAD" : "Volume fallback"));
+                                                    vad_label, dn_suffix));
             }
 
             const std::string llm_name = friendly_name(settings_.active_local_llm_id);
@@ -161,7 +168,10 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         if (entry.is_single_language()) {
                             ui.badge(core::find_language(entry.supported_lang).short_code, toast_kind::info);
                         } else if (!entry.supported_lang.empty()) {
-                            ui.badge("EU+RU", toast_kind::info);
+                            const char* multi_lbl = (entry.supported_lang == "ru,en")
+                                ? "RU+EN"
+                                : (entry.supported_lang.find("ja") != std::string::npos ? "CJK+EN" : "EU+RU");
+                            ui.badge(multi_lbl, toast_kind::info);
                         }
                         if (is_downloading) {
                             ui.badge("Downloading", toast_kind::info);
@@ -237,12 +247,19 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                     const bool has_primary =
                         (entry.kind == core::ModelKind::whisper_asr ||
                          entry.kind == core::ModelKind::local_llm_gguf ||
-                         entry.kind == core::ModelKind::silero_vad);
+                         entry.kind == core::ModelKind::silero_vad ||
+                         entry.kind == core::ModelKind::audio_enhancer);
                     if (has_primary) {
                         if (auto br = ui.row({col_weight(1.0f), col_weight(1.0f)}, tokens::space_sm)) {
-                            if (entry.kind == core::ModelKind::silero_vad) {
+                            if (entry.kind == core::ModelKind::silero_vad && is_slot_active) {
                                 ui.set_next_item_align(halign::stretch);
                                 if (p.icon_btn(glyph::refresh, "Reload", button_variant::standard)) { on_use(); }
+                            } else if (entry.kind == core::ModelKind::audio_enhancer) {
+                                ui.set_next_item_align(halign::stretch);
+                                if (p.icon_btn(glyph::check, is_slot_active ? "Enabled" : "Enable",
+                                               is_slot_active ? button_variant::standard : button_variant::primary)) {
+                                    on_use();
+                                }
                             } else {
                                 auto d = ui.disabled_if(is_slot_active);
                                 ui.set_next_item_align(halign::stretch);
@@ -290,15 +307,57 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
             ui.pop_id();
         };
 
-        // 2. Voice Activity Detection (Required, compact 1-row card)
-        if (auto card = p.card("1. Voice Activity Detection (Required)", glyph::mic)) {
+        // 2. Voice Activity Detection & Neural Audio Enhancement (compact 1-row default + collapsible Sherpa upgrades)
+        if (auto card = p.card("1. Voice Activity Detection & Neural Audio", glyph::mic)) {
+            std::size_t              primary_idx = static_cast<std::size_t>(-1);
+            std::vector<std::size_t> optional_audio;
             for (std::size_t i = 0; i < models_.catalog().size(); ++i) {
                 const auto& e = models_.catalog()[i];
-                if (e.kind != core::ModelKind::silero_vad) { continue; }
-                draw_model_row(i, e.id == settings_.active_vad_id, false, {}, true, false, [&] {
+                if (e.id == "silero-vad-v6") {
+                    primary_idx = i;
+                } else if (e.kind == core::ModelKind::silero_vad || e.kind == core::ModelKind::audio_enhancer) {
+                    optional_audio.push_back(i);
+                }
+            }
+            if (primary_idx != static_cast<std::size_t>(-1)) {
+                const auto& e = models_.catalog()[primary_idx];
+                draw_model_row(primary_idx, e.id == settings_.active_vad_id, false, {}, true, false, [&] {
                     settings_.active_vad_id = e.id;
+                    (void)settings_.save(core::paths::settings_file());
                     coord_.reload_asr_models(true);
                 });
+            }
+            if (!optional_audio.empty() &&
+                ui.collapsing_header("Optional Neural Audio Upgrades (TEN VAD 16 ms & GTCRN Denoiser)")) {
+                if (!sherpa_rt_installed) {
+                    auto cf = ui.with_font(fonts_.caption);
+                    ui.text_wrapped_colored(pal.warning,
+                                            "Install Sherpa-ONNX Audio Runtime in Section 4 below to activate TEN VAD or GTCRN.");
+                }
+                for (std::size_t k = 0; k < optional_audio.size(); ++k) {
+                    const std::size_t idx = optional_audio[k];
+                    const auto&       e   = models_.catalog()[idx];
+                    const bool        act = (e.kind == core::ModelKind::audio_enhancer)
+                        ? (settings_.gtcrn_mic_denoiser && sherpa_rt_installed)
+                        : (e.id == settings_.active_vad_id && sherpa_rt_installed);
+                    draw_model_row(idx, act, false, {}, false, k + 1 < optional_audio.size(), [&] {
+                        if (!sherpa_rt_installed) {
+                            ui.toast("Sherpa-ONNX Runtime Required",
+                                     "Download Sherpa-ONNX Audio Runtime in Section 4 below first.",
+                                     toast_kind::warning, 4.0f);
+                            return;
+                        }
+                        if (e.kind == core::ModelKind::audio_enhancer) {
+                            settings_.gtcrn_mic_denoiser = !settings_.gtcrn_mic_denoiser;
+                            (void)settings_.save(core::paths::settings_file());
+                            coord_.reload_asr_models(false);
+                        } else {
+                            settings_.active_vad_id = e.id;
+                            (void)settings_.save(core::paths::settings_file());
+                            coord_.reload_asr_models(true);
+                        }
+                    });
+                }
             }
         }
 
@@ -377,6 +436,12 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         const bool        rec       = (e.id == slot_lang.recommended_asr_id);
 
                         draw_model_row(idx, slot_act, other_act, other_lbl, rec, k + 1 < ordered.size(), [&] {
+                            if (e.id.starts_with("sherpa-") && !sherpa_rt_installed) {
+                                ui.toast("Sherpa-ONNX Runtime Required",
+                                         "Download Sherpa-ONNX Audio Runtime in Section 4 below first.",
+                                         toast_kind::warning, 4.0f);
+                                return;
+                            }
                             if (editing_peer) {
                                 settings_.active_peer_asr_id = (e.id == settings_.active_whisper_id) ? std::string{} : e.id;
                             } else {
@@ -455,8 +520,11 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         draw_model_row(idx, act, false, {}, rec, k + 1 < llms.size(), [&] {
                             settings_.active_local_llm_id = e.id;
                             (void)settings_.save(core::paths::settings_file());
+                            if (settings_.primary_provider == core::TranslatorProvider::local_llm) {
+                                coord_.prewarm_local_llm_async();
+                            }
                             ui.toast("Local Translator Updated",
-                                     std::format("{} will load on the next local translation", e.name),
+                                     std::format("{} selected for local offline translation", e.name),
                                      toast_kind::success, 3.0f);
                         });
                     }
@@ -464,19 +532,20 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
             }
         }
 
-        // 5. Local Engine Runtime (llama-server)
-        if (auto card = p.card("4. Local Engine Runtime (llama-server)", glyph::desktop)) {
+        // 5. Local Engine Runtimes (llama-server & Sherpa-ONNX)
+        if (auto card = p.card("4. Local Engine Runtimes (llama-server & Sherpa-ONNX)", glyph::desktop)) {
             {
                 auto cf = ui.with_font(fonts_.caption);
                 ui.text_wrapped_colored(
                     pal.text_dim,
-                    "Required for local offline translation models and llama-server speech models.");
+                    "llama-server powers offline GGUF translators & Qwen3-ASR; Sherpa-ONNX powers TEN VAD, GTCRN denoiser, SenseVoice, Parakeet JA & Moonshine.");
             }
             ui.separator();
 
             std::vector<std::size_t> rts;
             for (std::size_t i = 0; i < models_.catalog().size(); ++i) {
-                if (models_.catalog()[i].kind == core::ModelKind::llama_runtime) { rts.push_back(i); }
+                const auto k = models_.catalog()[i].kind;
+                if (k == core::ModelKind::llama_runtime || k == core::ModelKind::sherpa_runtime) { rts.push_back(i); }
             }
             for (std::size_t k = 0; k < rts.size(); ++k) {
                 const std::size_t idx = rts[k];

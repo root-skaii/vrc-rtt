@@ -1,11 +1,14 @@
 #include "asr/hallucination_filter.hpp"
 #include "asr/qwen_asr_engine.hpp"
+#include "asr/sherpa_engine.hpp"
 #include "asr/vad_segmenter.hpp"
 #include "asr/whisper_engine.hpp"
 #include "audio/noise_suppressor.hpp"
 #include "audio/resampler.hpp"
 #include "audio/tts_engine.hpp"
 #include "audio/wasapi_capture.hpp"
+#include "core/archive.hpp"
+#include "core/bzip2/bzlib.h"
 #include "core/env.hpp"
 #include "core/glossary.hpp"
 #include "core/json.hpp"
@@ -19,6 +22,7 @@
 #include "osc/vrchat_osc.hpp"
 #include "pipeline/coordinator.hpp"
 #include "platform/screen_bounds.hpp"
+#include "translate/deepl_translator.hpp"
 #include "translate/google_translator.hpp"
 #include "translate/llama_server_mgr.hpp"
 #include "translate/openai_translator.hpp"
@@ -31,6 +35,7 @@
 #include <cstdio>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <thread>
@@ -1315,10 +1320,21 @@ void test_perf_optimizations_and_human_speech()
         opts.low_lag_microbatch = true;
 
         const std::string opt_args = translate::build_llama_server_args("hymt.gguf", opts, false);
-        CHECK(opt_args.find("-np 1") != std::string::npos);
+        CHECK(opt_args.find("-fa on") != std::string::npos);
+        CHECK(opt_args.find("-np 2 --kv-unified -sps 0.5 --cache-ram 64") != std::string::npos);
+        CHECK(opt_args.find("--cache-reuse 32") != std::string::npos);
         CHECK(opt_args.find("--poll 0") != std::string::npos);
-        CHECK(opt_args.find("-fa on -ctk q8_0 -ctv q8_0 -b 256 -ub 128") != std::string::npos);
+        CHECK(opt_args.find("-b 256 -ub 128") != std::string::npos);
+        CHECK(opt_args.find("-ctk q8_0") == std::string::npos);
+        CHECK(opt_args.find("--reasoning-budget 0 --reasoning-format none --jinja") != std::string::npos);
         CHECK(opt_args.find("--main-gpu 1") != std::string::npos);
+
+        // Max Speed (`low_lag_microbatch=false`) MUST still keep Flash Attention `-fa on` with larger microbatches!
+        opts.low_lag_microbatch = false;
+        const std::string max_args = translate::build_llama_server_args("hymt.gguf", opts, false);
+        CHECK(max_args.find("-fa on") != std::string::npos);
+        CHECK(max_args.find("-b 512 -ub 256") != std::string::npos);
+        CHECK(max_args.find("-ctk q8_0") == std::string::npos);
 
         const std::string safe_args = translate::build_llama_server_args("hymt.gguf", opts, true);
         CHECK(safe_args.find("--poll 0") == std::string::npos);
@@ -1469,7 +1485,7 @@ void test_perf_optimizations_and_human_speech()
         core::Settings s;
         s.apply_performance_profile(1, 12); // VRChat Low-Lag
         CHECK(s.perf_profile == 1);
-        CHECK(s.whisper_dynamic_ctx == true);
+        CHECK(s.whisper_dynamic_ctx == false);
         CHECK(s.live_partial_preview == false);
         CHECK(s.pause_partials_in_vrchat == true);
         CHECK(s.low_priority_ai == true);
@@ -1486,7 +1502,7 @@ void test_perf_optimizations_and_human_speech()
         std::filesystem::remove(tmp, ec);
 
         CHECK(l.perf_profile == 1);
-        CHECK(l.whisper_dynamic_ctx == true);
+        CHECK(l.whisper_dynamic_ctx == false);
         CHECK(l.whisper_beam_size == 1);
         CHECK(l.whisper_gpu_device == 1);
         CHECK(l.local_llm_gpu_device == 0);
@@ -1524,10 +1540,17 @@ void test_perf_optimizations_and_human_speech()
         CHECK(p2.starts_with("Hint: "));
         CHECK(core::text::utf8_char_count(p2) <= 50);
 
-        // Settings round-trip for beam_size, asr_rolling_context, peer_vad_min_silence_ms
+        // Settings round-trip for beam_size, asr_rolling_context, adaptive_endpoint, gtcrn_mic_denoiser, peer_vad_min_silence_ms
         core::Settings s2;
+        CHECK(s2.mic_noise_suppression == 1);
+        CHECK(s2.whisper_dynamic_ctx == false);
+        CHECK(s2.asr_rolling_context == false);
+        CHECK(s2.adaptive_endpoint == false);
+        CHECK(s2.gtcrn_mic_denoiser == false);
         s2.whisper_beam_size       = 3;
-        s2.asr_rolling_context     = false;
+        s2.asr_rolling_context     = true;
+        s2.adaptive_endpoint       = true;
+        s2.gtcrn_mic_denoiser      = true;
         s2.peer_vad_min_silence_ms = 720;
         const auto tmp2 = (std::filesystem::temp_directory_path() / "vrc_rtt_selftest_s2t.ini").string();
         CHECK(s2.save(tmp2));
@@ -1536,8 +1559,182 @@ void test_perf_optimizations_and_human_speech()
         std::error_code ec2;
         std::filesystem::remove(tmp2, ec2);
         CHECK(l2.whisper_beam_size == 3);
-        CHECK(l2.asr_rolling_context == false);
+        CHECK(l2.asr_rolling_context == true);
+        CHECK(l2.adaptive_endpoint == true);
+        CHECK(l2.gtcrn_mic_denoiser == true);
         CHECK(l2.peer_vad_min_silence_ms == 720);
+    }
+
+    // 7. Polyphase 44.1kHz resampler, static compact system prompt,
+    //    DeepL API payload/endpoint, Sherpa-ONNX helpers, adaptive endpointing, and Phase 2/3 catalog entries
+    {
+        // Non-integer polyphase resampler (44.1 kHz -> 16 kHz) preserves sine amplitude accurately
+        audio::SincResampler rs44;
+        rs44.configure(44100, 16000);
+        std::vector<float> in44(4410); // 100 ms of 440 Hz sine
+        for (std::size_t i = 0; i < in44.size(); ++i) {
+            in44[i] = 0.25f * std::sin(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 44100.0f);
+        }
+        std::vector<float> out16;
+        rs44.process(in44, out16);
+        CHECK(out16.size() >= 1540 && out16.size() <= 1620);
+        const auto lv44 = audio::measure_levels(out16);
+        CHECK(lv44.rms > 0.14f && lv44.rms < 0.21f);
+
+        // Compact local chat prompt keeps `system` static across different glossary hits (100% KV prefix reuse)
+        core::Settings sc;
+        sc.my_language     = "ru";
+        sc.target_language = "ja";
+        core::Glossary gc;
+        gc.entries.push_back({"ru", "ja", "фуллтрек", "フルトラ", true, false, true});
+        const auto m_a = translate::build_chat_messages({core::UtteranceDirection::outgoing, "Привет", {}, {}}, sc, gc, true);
+        const auto m_b = translate::build_chat_messages({core::UtteranceDirection::outgoing, "Надеваю фуллтрек", {}, {}}, sc, gc, true);
+        CHECK((*m_a.as_array())[0].find("content")->as_string() == (*m_b.as_array())[0].find("content")->as_string());
+        CHECK((*m_b.as_array())[1].find("content")->as_string().find("フルトラ") != std::string::npos);
+
+        // DeepL endpoint selection & payload mapping
+        CHECK(translate::deepl_endpoint_url("abc-123:fx") == "https://api-free.deepl.com/v2/translate");
+        CHECK(translate::deepl_endpoint_url("pro-key-999") == "https://api.deepl.com/v2/translate");
+        CHECK(translate::map_deepl_lang_code("zh", true) == "ZH-HANS");
+        CHECK(translate::map_deepl_lang_code("zh-tw", true) == "ZH-HANT");
+        CHECK(translate::map_deepl_lang_code("en", true) == "EN-US");
+        CHECK(translate::map_deepl_lang_code("en", false) == "EN");
+        core::Settings dl_s;
+        dl_s.my_language     = "ru";
+        dl_s.target_language = "ja";
+        dl_s.tone            = core::TonePreset::polite;
+        const auto dl_p      = translate::build_deepl_payload({core::UtteranceDirection::outgoing, "Привет", {}, {}}, dl_s);
+        CHECK(dl_p.find("target_lang")->as_string() == "JA");
+        CHECK(dl_p.find("source_lang")->as_string() == "RU");
+        CHECK(dl_p.find("formality")->as_string() == "prefer_more");
+
+        // Sherpa-ONNX classifier & SenseVoice language normalization
+        CHECK(asr::classify_sherpa_asr_id("sherpa-sensevoice-int8") == asr::SherpaAsrKind::sense_voice);
+        CHECK(asr::classify_sherpa_asr_id("sherpa-parakeet-ja-int8") == asr::SherpaAsrKind::parakeet);
+        CHECK(asr::classify_sherpa_asr_id("sherpa-moonshine-ja") == asr::SherpaAsrKind::moonshine);
+        CHECK(asr::normalize_sherpa_lang_code("<|ja|>") == "ja");
+        CHECK(asr::normalize_sherpa_lang_code("<|yue|>") == "zh");
+        CHECK(asr::normalize_sherpa_lang_code("<|nospeech|>").empty());
+
+        // Adaptive fast endpointing triggers earlier on crisp short replies (<1.8s)
+        {
+            asr::VadSegmenter seg;
+            std::vector<std::vector<float>> done;
+            asr::VadParams vp{};
+            vp.threshold         = 0.5f;
+            vp.min_speech_ms     = 96;
+            vp.min_silence_ms    = 450; // 15 windows normally; adaptive ~315ms = 10 windows!
+            vp.emit_partials     = false;
+            vp.adaptive_endpoint = true;
+            seg.configure(vp, {
+                .evaluate_probs = [](std::span<const float> s, std::vector<float>& probs) {
+                    const std::size_t nw = s.size() / 512;
+                    probs.resize(nw);
+                    for (std::size_t i = 0; i < nw; ++i) {
+                        probs[i] = audio::measure_levels(s.subspan(i * 512, 512)).rms > 0.05f ? 0.95f : 0.02f;
+                    }
+                },
+                .reset_vad_state       = [] {},
+                .on_speech_start       = nullptr,
+                .on_partial_audio      = nullptr,
+                .on_utterance_complete = [&](std::vector<float> u) { done.push_back(std::move(u)); },
+            });
+            std::vector<float> short_word(512 * 10, 0.2f);   // 320 ms crisp reply
+            std::vector<float> short_sil(512 * 11, 0.0f);    // 352 ms (< 450 ms, >= 315 ms!)
+            seg.push_samples(short_word);
+            seg.push_samples(short_sil);
+            CHECK(done.size() == 1);
+        }
+
+        // Phase 2 & 3 catalog presence & metadata checks
+        core::ModelManager mm;
+        CHECK(mm.find("gemma-4-e4b-it-q4") != nullptr);
+        CHECK(mm.find("hymt3-30b-a3b-q4") != nullptr);
+        CHECK(mm.find("qwen3.5-0.8b-q4") != nullptr);
+        CHECK(mm.find("llama-runtime-cuda13") != nullptr);
+        CHECK(mm.find("sherpa-runtime") != nullptr);
+        CHECK(mm.find("ten-vad") != nullptr);
+        CHECK(mm.find("gtcrn-denoiser") != nullptr);
+        CHECK(mm.find("sherpa-gigaam-v4-ru-en") != nullptr &&
+              mm.find("sherpa-gigaam-v4-ru-en")->supports_language("ru") &&
+              mm.find("sherpa-gigaam-v4-ru-en")->supports_language("en"));
+        CHECK(mm.find("sherpa-gigaam-v3-ru") != nullptr && mm.find("sherpa-gigaam-v3-ru")->supports_language("ru"));
+        CHECK(asr::classify_sherpa_asr_id("sherpa-gigaam-v4-ru-en") == asr::SherpaAsrKind::gigaam);
+        CHECK(asr::classify_sherpa_asr_id("sherpa-gigaam-v3-ru") == asr::SherpaAsrKind::gigaam);
+        CHECK(mm.find("sherpa-parakeet-ja-int8") != nullptr && mm.find("sherpa-parakeet-ja-int8")->supports_language("ja"));
+        CHECK(mm.find("sherpa-sensevoice-int8") != nullptr && mm.find("sherpa-sensevoice-int8")->supports_language("ja") &&
+              mm.find("sherpa-sensevoice-int8")->supports_language("ko"));
+        CHECK(mm.find("sherpa-moonshine-ja") != nullptr && mm.find("sherpa-moonshine-en") != nullptr);
+
+        // Standalone "виар" -> "VR" while "виарчат" -> "VRChat" (never over-expanding VR into VRChat)
+        {
+            const auto gd = core::Glossary::defaults();
+            CHECK(core::normalize_asr_text("Я играю в виар сегодня", "ru", gd) == "Я играю в VR сегодня");
+            CHECK(core::normalize_asr_text("Заходи в виарчат", "ru", gd) == "Заходи в VRChat");
+        }
+
+        // Native in-process `.tar.bz2` extraction + path traversal safety
+        {
+            auto append_tar_entry = [](std::vector<unsigned char>& tar, std::string_view name, std::string_view body) {
+                unsigned char hdr[512]{};
+                const std::size_t nlen = (std::min)(name.size(), std::size_t{99});
+                std::memcpy(hdr, name.data(), nlen);
+                std::snprintf(reinterpret_cast<char*>(hdr + 100), 8, "%07o", 0644);
+                std::snprintf(reinterpret_cast<char*>(hdr + 108), 8, "%07o", 0);
+                std::snprintf(reinterpret_cast<char*>(hdr + 116), 8, "%07o", 0);
+                std::snprintf(reinterpret_cast<char*>(hdr + 124), 12, "%011llo", static_cast<unsigned long long>(body.size()));
+                std::snprintf(reinterpret_cast<char*>(hdr + 136), 12, "%011o", 0);
+                std::memset(hdr + 148, ' ', 8);
+                hdr[156] = '0';
+                std::memcpy(hdr + 257, "ustar", 6);
+                hdr[263] = '0';
+                hdr[264] = '0';
+                unsigned int sum = 0;
+                for (int i = 0; i < 512; ++i) { sum += hdr[i]; }
+                std::snprintf(reinterpret_cast<char*>(hdr + 148), 7, "%06o", sum);
+                hdr[154] = '\0';
+                hdr[155] = ' ';
+                tar.insert(tar.end(), hdr, hdr + 512);
+                tar.insert(tar.end(), reinterpret_cast<const unsigned char*>(body.data()),
+                           reinterpret_cast<const unsigned char*>(body.data()) + body.size());
+                const std::size_t pad = (512u - (body.size() % 512u)) % 512u;
+                tar.insert(tar.end(), pad, 0);
+            };
+            std::vector<unsigned char> tar_raw;
+            append_tar_entry(tar_raw, "pkg/lib/hello.txt", "sherpa-ok-123");
+            append_tar_entry(tar_raw, "../evil.txt", "must-not-escape");
+            tar_raw.insert(tar_raw.end(), 1024, 0);
+
+            unsigned int bz_len = static_cast<unsigned int>(tar_raw.size() + 1024u);
+            std::vector<char> bz_buf(bz_len);
+            const int bz_rc = BZ2_bzBuffToBuffCompress(
+                bz_buf.data(), &bz_len,
+                reinterpret_cast<char*>(tar_raw.data()), static_cast<unsigned int>(tar_raw.size()),
+                1, 0, 0);
+            CHECK(bz_rc == BZ_OK);
+
+            const auto tmp_base = std::filesystem::temp_directory_path() / "vrc_rtt_tarbz2_selftest";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_base, ec);
+            std::filesystem::create_directories(tmp_base, ec);
+            const auto bz_path  = tmp_base / "sample.tar.bz2";
+            const auto out_dir  = tmp_base / "out";
+            {
+                std::ofstream f(bz_path, std::ios::binary | std::ios::trunc);
+                f.write(bz_buf.data(), static_cast<std::streamsize>(bz_len));
+            }
+            std::string ext_err;
+            CHECK(core::extract_archive(core::text::narrow(bz_path.wstring()),
+                                        core::text::narrow(out_dir.wstring()),
+                                        &ext_err));
+            const auto extracted_file = out_dir / "pkg" / "lib" / "hello.txt";
+            CHECK(std::filesystem::is_regular_file(extracted_file, ec));
+            CHECK(!std::filesystem::exists(tmp_base / "evil.txt", ec));
+            std::ifstream rf(extracted_file, std::ios::binary);
+            const std::string got((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            CHECK(got == "sherpa-ok-123");
+            std::filesystem::remove_all(tmp_base, ec);
+        }
     }
 }
 

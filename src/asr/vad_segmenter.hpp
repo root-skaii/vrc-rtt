@@ -17,6 +17,7 @@ struct VadParams {
     int   pre_roll_ms{350};
     int   partial_interval_ms{550};
     bool  emit_partials{true};
+    bool  adaptive_endpoint{true}; // Tightens trailing silence wait (~30%) on crisp short interjections (<1.8s)
 };
 
 struct VadCallbacks {

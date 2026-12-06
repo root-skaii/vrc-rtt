@@ -23,10 +23,11 @@ If you're not into AI terms, here's all you need to know:
 
 ---
 
-## 1. Voice Activity Detection (Required)
+## 1. Voice Activity Detection & Neural Audio
 
-- **Silero VAD v6.2.0** (~0.8 MB).
-- Download this first. Without it, the app has to guess speech from simple volume levels, which makes background noise or breathing much more likely to trigger accidental translations.
+- **Silero VAD v6.2.0** (~864 KB) - default neural VAD (zero extra runtime).
+- **TEN VAD (16 ms Low-Latency)** (~324 KB) - modern 16 ms neural VAD with ~30–48% lower CPU overhead and faster speech-end detection than Silero (requires the optional **Sherpa-ONNX** runtime in Section 4).
+- **GTCRN Neural Speech Denoiser** (~523 KB) - ultra-light neural mic denoiser (`<10 ms` CPU) that strips mechanical keyboards, mouse clicks, and fan noise before Speech-to-Text (requires **Sherpa-ONNX** runtime).
 
 ---
 
@@ -36,8 +37,9 @@ This is what hears your voice and VRChat players' voices. It runs **locally on y
 
 - **My Mic vs. VRChat tabs**: You can use one all-around model for both, **or** assign a different specialist model to each side (for example, a Russian-tuned model for your mic and a Japanese or Chinese model for VRChat).
 - **Recommended picks**:
-  - Look for the **Recommended** badge or the "Recommended for ..." line right above the listthat's usually the best starting point for your language.
+  - Look for the **Recommended** badge or the "Recommended for ..." line right above the list-that's usually the best starting point for your language.
   - **Best for Russian, English & European languages**: `Parakeet TDT 0.6B v3 (Q8_0)` (fast Vulkan GPU, zero silence hallucinations) or `(Q4_K)` (blazing fast on pure CPU with 0 VRAM).
+  - **Fast 0-VRAM CPU Japanese & CJK (via Sherpa-ONNX)**: `Parakeet TDT-CTC 0.6B JA (ONNX INT8)`, `SenseVoiceSmall CJK+EN (ONNX INT8)` (10–17× faster than Whisper Small + BGM filtering), or `Moonshine v2 Base JA/EN`.
   - **Good all-rounders for Japanese & all 30 languages**: `Whisper Large-v3-Turbo (Q8_0)` or `(Q5_0)` - fast and works across all 30 languages.
   - **Language specialists**: Dedicated models for Russian, Japanese (`Kotoba-Whisper`), English, and German give even cleaner results for those languages.
   - **Older PC / laptop without a dedicated graphics card**: Pick `Whisper Small (Q5_1)` or `Whisper Base (Q5_1)`.
@@ -49,15 +51,12 @@ This is what hears your voice and VRChat players' voices. It runs **locally on y
 
 You only need this section if you want **100% offline translation** (with **Local Offline Translator** selected in the **Engines** tab).
 
-- **Dedicated MT**: Models built specifically for translation (fast, small, stay on task-great defaults like `PLaMo 3 Translate 2B` for Japanese pairs or `HY-MT3 1.8B` for general pairs).
-- **Chat**: General-purpose local AI models (like `Gemma 4 E2B`, `Tiny Aya Global`, or `Qwen3.5`) that also follow custom tone/style instructions.
+- **Dedicated MT**: Models built specifically for translation (fast, small, stay on task-great defaults like `PLaMo 3 Translate 0.8B/2B` for Japanese pairs or `HY-MT3 1.8B / 7B / 30B-A3B MoE` for 102-language coverage).
+- **Chat**: General-purpose local AI models (like `Gemma 4 E2B / E4B`, `Tiny Aya Global`, or `Qwen3.5 0.8B / 2B / 4B / 9B`) that also follow custom tone/style instructions.
 
 ---
 
-## 4. Local Engine Runtime (`llama-server`) *(Optional)*
+## 4. Local Engine Runtimes (`llama-server` & `Sherpa-ONNX`) *(Optional)*
 
-Only needed if you downloaded a **Local GGUF** translator (Section 3) or **Qwen3-ASR** (Section 2). Pick the one that matches your PC:
-
-- **Vulkan**  Best default for almost every gaming PC (works on NVIDIA, AMD, and Intel GPUs).
-- **CUDA 12.4**  Optional alternative specifically for NVIDIA cards.
-- **CPU**  Use this if your PC doesn't have a dedicated graphics card (or if you want to keep 100% of your GPU free for VRChat).
+- **`llama-server` (Vulkan / CUDA 12.4 / CUDA 13 / CPU)**: Needed for Section 3 offline GGUF translators or `Qwen3-ASR`. **Vulkan** is the best default for almost every gaming PC (NVIDIA, AMD, Intel); **CUDA 13** targets modern RTX 40/50 drivers.
+- **`Sherpa-ONNX` (~8 MB)**: Optional ONNX runtime DLLs enabling **TEN VAD**, **GTCRN neural denoiser**, **GigaAM-v4 RU+EN / GigaAM-v3 RU**, **Parakeet JA**, **SenseVoiceSmall**, and **Moonshine v2**.

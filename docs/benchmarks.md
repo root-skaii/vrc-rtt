@@ -3,7 +3,7 @@
 > **About This Benchmark**  
 > This document summarizes empirical latency, accuracy, hallucination, and translation-quality evaluations of local Speech-to-Text (S2T) and offline Translation (GGUF) models supported by VRC-RTT. All measurements were executed directly through VRC-RTT's native inference pipelines-`whisper.cpp v1.9.6` (`whisper.dll` + `parakeet.dll`) and `llama.cpp` (`llama-server`)-to reflect real in-app behavior rather than synthetic framework microbenchmarks.
 >
-> **Reference Test Environment:** Mid-range 8 GB VRAM discrete GPU (NVIDIA RTX 4060, Vulkan backend) · 6-core / 12-thread desktop CPU (AMD Ryzen 5 5500, AVX2 SIMD) · 32 GB RAM · Windows 11 x64.  
+> **Reference Test Environment:** Mid-range 8 GB VRAM discrete GPU (NVIDIA RTX 4060, Vulkan backend) · 6-core / 12-thread desktop CPU (AMD Ryzen 5 5500, AVX2 SIMD) · 32 GB RAM · Windows 10 x64.  
 > *Absolute timings scale with hardware, active VRChat VRAM pressure, and utterance length; relative rankings and behavioral findings hold across typical gaming PCs.*
 
 ---

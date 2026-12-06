@@ -16,28 +16,33 @@ Open **Engines** (`Ctrl+2`) to choose *what* translates your text from one langu
 
 ---
 
-## The 5 Engine Options
+## The 6 Engine Options
 
 1. **Google Translate (Free · Zero Setup)**
-   - Click **Use Google** and you're doneno account, no API key, no graphics memory used.
+   - Click **Use Google** and you're done-no account, no API key, no graphics memory used.
    - Fast and reliable, though it can sound a little robotic with casual slang compared to AI translators.
 
 2. **Alibaba DashScope (Official Qwen API)**
    - Connects to Alibaba's Qwen translation models (`qwen-mt-flash`, etc.) and chat models (`qwen-flash`, etc.).
    - Very fast and especially strong for Japanese, Chinese, Korean, Russian, and English.
-   - **Region**: Pick `intl` (Singapore  usually includes free starter tokens for new accounts) or `cn` (Beijing).
+   - **Region**: Pick `intl` (Singapore - usually includes free starter tokens for new accounts) or `cn` (Beijing).
 
 3. **OpenCode Go**
    - Cloud AI service (uses no local GPU memory) with built-in model presets you can pick with one click.
 
 4. **Local Offline Translator (GGUF via `llama-server`)**
-   - Translates completely on your own PCworks even without internet and has no per-message cost.
+   - Translates completely on your own PC-works even without internet and has no per-message cost.
+   - Pre-warms in the background on startup and uses dual unified-KV slots so outgoing and incoming prompts stay warm simultaneously.
    - Requires downloading a translation model + `llama-server` runtime in the **Models** tab (`Ctrl+3`).
    - *Tip:* If VRChat is already maxing out your graphics card, turn **off** "Run Local Translator on GPU" (or lower the GPU layers slider) so it uses normal RAM/CPU instead.
 
 5. **Custom OpenAI-Compatible Endpoint**
    - Connects to almost any other AI provider or local tool.
-   - Includes 1-click fill-in templates for **Groq**, **Gemini**, **OpenRouter**, **Ollama**, and **LM Studio**just pick a template and paste your key.
+   - Includes 1-click fill-in templates for **Cerebras** (ultra-low-latency 2,000+ tok/s), **Groq**, **Gemini**, **NVIDIA NIM**, **OpenRouter**, **Ollama**, and **LM Studio**-just pick a template and paste your key.
+
+6. **DeepL API (Free / Pro · Dedicated MT)**
+   - Official DeepL REST API v2 with native formality control (`casual` / `polite`) and zero local GPU usage.
+   - Automatically selects the Free endpoint (`api-free.deepl.com`, 500k free chars/month) when your key ends with `:fx`, or Pro (`api.deepl.com`) otherwise.
 
 ---
 

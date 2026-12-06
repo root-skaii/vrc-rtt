@@ -1,6 +1,7 @@
 #pragma once
 
 #include "asr/qwen_asr_engine.hpp"
+#include "asr/sherpa_engine.hpp"
 #include "asr/vad_segmenter.hpp"
 #include "asr/whisper_engine.hpp"
 #include "audio/noise_suppressor.hpp"
@@ -40,6 +41,7 @@ struct TelemetryStats {
     std::size_t   cache_size{};
     double        last_asr_ms{};
     double        last_llm_ms{};
+    double        last_ttft_ms{};
     double        last_total_ms{};
 
     std::vector<float> asr_history;
@@ -81,6 +83,8 @@ struct PipelineSnapshot {
     bool          mic_asr_loaded{};
     bool          peer_asr_loaded{};
     bool          silero_loaded{};
+    bool          ten_vad_loaded{};
+    bool          gtcrn_loaded{};
     bool          local_llm_running{};
     bool          osc_recv_bound{};
     int           osc_active_send_port{9000};
@@ -154,6 +158,7 @@ public:
     void apply_audio_and_osc_settings();
     void sync_language_and_tts();
     void reload_asr_models(bool force_vad = false);
+    void prewarm_local_llm_async();
     void reload_env(std::string* status_msg = nullptr);
 
     // Submits manual text from quick-compose bar (sends target-language text directly if unmistakable script, else translates).
@@ -193,12 +198,29 @@ private:
         std::jthread            thread;
     };
 
+    struct TranslateJob {
+        core::UtteranceDirection dir{};
+        std::string              source_text;
+        double                   asr_ms{};
+        bool                     send_to_osc{};
+        std::string              source_lang_override;
+    };
+
+    struct TranslateLane {
+        std::mutex               mu;
+        std::condition_variable  cv;
+        std::deque<TranslateJob> queue;
+        std::jthread             thread;
+    };
+
     struct TranslateWorker {
         std::shared_ptr<std::atomic<bool>> done;
         std::jthread                       thread;
     };
 
     void asr_worker_loop(bool is_mic);
+    void translate_lane_loop(bool outgoing_lane);
+    void enqueue_translation(TranslateJob job);
     void asr_loader_loop();
     void reload_asr_models_impl(const std::string& vad_id,
                                 bool               force_vad,
@@ -210,7 +232,10 @@ private:
                                 int                gpu_device,
                                 int                cpu_threads,
                                 bool               low_priority,
-                                bool               reserve_cores);
+                                bool               reserve_cores,
+                                bool               gtcrn_enabled,
+                                float              mic_vad_thresh,
+                                float              peer_vad_thresh);
     void translate_and_dispatch(core::UtteranceDirection dir,
                                 std::string              source_text,
                                 double                   asr_ms,
@@ -234,11 +259,19 @@ private:
     asr::WhisperEngine                  whisper_;      // Mic Whisper engine (or shared when mic == peer)
     asr::WhisperEngine                  peer_whisper_; // Dedicated VRChat Peer Whisper/Kotoba engine when mic != peer
     asr::QwenAsrEngine                  qwen_asr_;     // Shared Qwen3-ASR llama-server engine
+    asr::SherpaAsrEngine                mic_sherpa_;   // Mic Sherpa-ONNX engine (SenseVoice / Parakeet JA / Moonshine)
+    asr::SherpaAsrEngine                peer_sherpa_;  // Dedicated Peer Sherpa-ONNX engine when mic != peer
     std::atomic<bool>                   mic_uses_qwen_{false};
     std::atomic<bool>                   peer_uses_qwen_{false};
+    std::atomic<bool>                   mic_uses_sherpa_{false};
+    std::atomic<bool>                   peer_uses_sherpa_{false};
     std::atomic<bool>                   peer_shares_mic_whisper_{true};
-    std::unique_ptr<asr::SileroVadInstance> mic_vad_model_;
-    std::unique_ptr<asr::SileroVadInstance> peer_vad_model_;
+    std::atomic<bool>                   peer_shares_mic_sherpa_{false};
+    std::unique_ptr<asr::SileroVadInstance>    mic_vad_model_;
+    std::unique_ptr<asr::SileroVadInstance>    peer_vad_model_;
+    std::unique_ptr<asr::SherpaTenVadInstance> mic_ten_vad_;
+    std::unique_ptr<asr::SherpaTenVadInstance> peer_ten_vad_;
+    asr::SherpaGtcrnDenoiser                   mic_gtcrn_;
     audio::NoiseSuppressor              mic_ns_;
     audio::NoiseSuppressor              peer_ns_;
     std::vector<float>                  mic_ns_buf_;
@@ -263,6 +296,11 @@ private:
 
     AsrStreamWorker mic_asr_;
     AsrStreamWorker peer_asr_;
+    TranslateLane   outgoing_tx_;
+    TranslateLane   incoming_tx_;
+    std::atomic<std::int64_t> last_mic_rms_wake_ms_{0};
+    std::atomic<std::int64_t> last_peer_rms_wake_ms_{0};
+    std::atomic<bool>         prewarm_busy_{false};
 
     std::mutex              reload_mu_;
     std::condition_variable reload_cv_;
@@ -279,6 +317,9 @@ private:
     int                     pending_cpu_threads_{4};
     bool                    pending_low_priority_{true};
     bool                    pending_reserve_cores_{true};
+    bool                    pending_gtcrn_enabled_{false};
+    float                   pending_mic_vad_thresh_{0.45f};
+    float                   pending_peer_vad_thresh_{0.45f};
     std::atomic<bool>       asr_reload_busy_{false};
     std::atomic<bool>       vrchat_running_{false};
     std::atomic<std::int64_t> last_housekeeping_ms_{0};

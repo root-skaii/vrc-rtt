@@ -37,16 +37,26 @@ std::string build_llama_server_args(std::string_view          gguf_path,
     const bool        plamo3  = gguf_lo.find("plamo-3-translate") != std::string::npos;
 
     std::string args = std::format(
-        "-m \"{}\" --host 127.0.0.1 --port {} -ngl {} -t {} -c {} --cache-reuse 256 --no-webui",
+        "-m \"{}\" --host 127.0.0.1 --port {} -ngl {} -t {} -c {} --cache-reuse 32 --no-webui",
         gguf_path, opts.port, ngl, threads, ctx);
 
     if (!safe_fallback) {
-        args += " -np 1";
+        // Always enable Flash Attention (-fa on) regardless of profile, cap host prompt-cache RAM to 64 MiB
+        // (llama-server defaults to 8192 MiB!), and run 2 unified-KV slots (-np 2 --kv-unified -sps 0.5) so
+        // Outgoing (My->Target) and Incoming (Target->My) system prefixes stay simultaneously warm without evicting each other.
+        args += " -fa on -np 2 --kv-unified -sps 0.5 --cache-ram 64";
         if (opts.low_priority) {
             args += " --poll 0";
         }
         if (opts.low_lag_microbatch) {
-            args += " -fa on -ctk q8_0 -ctv q8_0 -b 256 -ub 128";
+            // Keep FP16 KV cache (empirically 1.4-1.9x faster startup, avoids 10s+ Vulkan q8_0 KV stalls on HY-MT3,
+            // and preserves glossary fidelity); bound microbatches so VRChat frames never stall.
+            args += " -b 256 -ub 128";
+        } else {
+            args += " -b 512 -ub 256";
+        }
+        if (!plamo3) {
+            args += " --reasoning-budget 0 --reasoning-format none --jinja";
         }
         if (opts.use_gpu && opts.gpu_device >= 0) {
             args += std::format(" --main-gpu {}", opts.gpu_device);

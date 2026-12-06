@@ -179,6 +179,8 @@ TranslationResult run_openai_compat_translation(
         }
 
         raw_out.clear();
+        const auto attempt_t0 = std::chrono::steady_clock::now();
+        bool       got_first  = false;
         const auto sse = core::http_post_sse(
             url, payload.dump(false), headers,
             [&](std::string_view data_line) -> bool {
@@ -189,10 +191,19 @@ TranslationResult run_openai_compat_translation(
                 const auto& c0 = (*choices->as_array())[0];
                 if (const auto* delta = c0.find("delta"); delta != nullptr) {
                     if (const auto* content = delta->find("content"); content != nullptr && content->is_string()) {
-                        raw_out.append(content->as_string());
-                        if (on_partial_text) {
-                            const auto parsed = parse_translation_output(raw_out);
-                            if (!parsed.translation.empty()) { on_partial_text(parsed.translation); }
+                        const std::string_view piece = content->as_string();
+                        if (!piece.empty()) {
+                            if (!got_first) {
+                                got_first   = true;
+                                out.ttft_ms = std::chrono::duration<double, std::milli>(
+                                                  std::chrono::steady_clock::now() - attempt_t0)
+                                                  .count();
+                            }
+                            raw_out.append(piece);
+                            if (on_partial_text) {
+                                const auto parsed = parse_translation_output(raw_out);
+                                if (!parsed.translation.empty()) { on_partial_text(parsed.translation); }
+                            }
                         }
                     }
                 } else if (const auto* msg = c0.find("message"); msg != nullptr) {

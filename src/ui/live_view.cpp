@@ -71,10 +71,10 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                     msg   = "Loading local speech recognition model...";
                     dot_c = pal.accent_hover;
                 } else if (mic_missing && !peer_missing) {
-                    msg = std::format("Mic S2T model ({}) is not installed — pick or download one in Models.",
+                    msg = std::format("Mic S2T model ({}) is not installed - pick or download one in Models.",
                                       settings_.active_whisper_id);
                 } else if (peer_missing && !mic_missing) {
-                    msg = std::format("VRChat S2T model ({}) is not installed — pick or download one in Models.",
+                    msg = std::format("VRChat S2T model ({}) is not installed - pick or download one in Models.",
                                       settings_.effective_peer_asr_id());
                 } else {
                     msg = std::format("Download Silero VAD + {} in Models to enable voice recognition.",

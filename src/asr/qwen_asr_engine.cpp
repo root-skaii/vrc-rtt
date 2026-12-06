@@ -370,6 +370,7 @@ bool QwenAsrEngine::start_server_locked(std::string_view llama_exe_path,
         port, ngl, threads,
         use_gpu ? L"" : L" --no-mmproj-offload");
     if (!safe_fallback) {
+        wcmd += L" -fa on --cache-ram 0 --reasoning-budget 0";
         if (low_priority) { wcmd += L" --poll 0"; }
         if (use_gpu && gpu_device >= 0) { wcmd += std::format(L" --main-gpu {}", gpu_device); }
     }

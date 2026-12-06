@@ -70,11 +70,68 @@ void HighPassFilter::process_inplace(std::span<float> samples) noexcept
     }
 }
 
+void SincResampler::build_filter_table()
+{
+    const double     cutoff = std::min(1.0, static_cast<double>(dst_rate_) / static_cast<double>(src_rate_)) * 0.92;
+    constexpr double beta   = 5.0;
+    const double     inv_i0 = 1.0 / bessel_i0(beta);
+
+    if (src_rate_ > dst_rate_ && (src_rate_ % dst_rate_) == 0) {
+        int_decim_ = src_rate_ / dst_rate_;
+        // Exact integer decimation (e.g. 48000 -> 16000 = 3:1): only phase 0 is needed!
+        poly_table_.resize(static_cast<std::size_t>(k_taps));
+        double wsum = 0.0;
+        for (int idx = 0; idx < k_taps; ++idx) {
+            const int    k = idx - k_half_taps + 1;
+            const double d = static_cast<double>(k);
+            const double n = d / static_cast<double>(k_half_taps);
+            double       w = 0.0;
+            if (std::abs(n) < 1.0) {
+                const double win = bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - n * n))) * inv_i0;
+                w                = sinc(d * cutoff) * win * cutoff;
+            }
+            poly_table_[static_cast<std::size_t>(idx)] = static_cast<float>(w);
+            wsum += w;
+        }
+        if (wsum > 1e-9) {
+            const float inv = static_cast<float>(1.0 / wsum);
+            for (float& c : poly_table_) { c *= inv; }
+        }
+        return;
+    }
+
+    int_decim_ = 0;
+    // Precompute (k_phases + 1) rows so fractional positions can linearly interpolate between row p and p+1.
+    poly_table_.resize(static_cast<std::size_t>((k_phases + 1) * k_taps));
+    for (int p = 0; p <= k_phases; ++p) {
+        const double frac = static_cast<double>(p) / static_cast<double>(k_phases);
+        float*       row  = poly_table_.data() + static_cast<std::size_t>(p * k_taps);
+        double       wsum = 0.0;
+        for (int idx = 0; idx < k_taps; ++idx) {
+            const int    k = idx - k_half_taps + 1;
+            const double d = static_cast<double>(k) - frac;
+            const double n = d / static_cast<double>(k_half_taps);
+            double       w = 0.0;
+            if (std::abs(n) < 1.0) {
+                const double win = bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - n * n))) * inv_i0;
+                w                = sinc(d * cutoff) * win * cutoff;
+            }
+            row[idx] = static_cast<float>(w);
+            wsum += w;
+        }
+        if (wsum > 1e-9) {
+            const float inv = static_cast<float>(1.0 / wsum);
+            for (int idx = 0; idx < k_taps; ++idx) { row[idx] *= inv; }
+        }
+    }
+}
+
 void SincResampler::configure(int src_rate_hz, int dst_rate_hz)
 {
     src_rate_ = std::max(8000, src_rate_hz);
     dst_rate_ = std::max(8000, dst_rate_hz);
     step_     = static_cast<double>(src_rate_) / static_cast<double>(dst_rate_);
+    build_filter_table();
     reset();
 }
 
@@ -91,46 +148,72 @@ void SincResampler::process(std::span<const float> in, std::vector<float>& out)
         out.insert(out.end(), in.begin(), in.end());
         return;
     }
+    if (poly_table_.empty()) { build_filter_table(); }
 
-    const std::size_t prev_hist = history_.size();
     history_.insert(history_.end(), in.begin(), in.end());
 
-    const double cutoff = std::min(1.0, static_cast<double>(dst_rate_) / static_cast<double>(src_rate_)) * 0.92;
-    constexpr double beta   = 5.0;
-    const double     inv_i0 = 1.0 / bessel_i0(beta);
+    const std::size_t est_out = static_cast<std::size_t>(static_cast<double>(in.size()) / step_) + 4u;
+    out.reserve(out.size() + est_out);
+
+    const int max_center_i = static_cast<int>(history_.size()) - k_half_taps - 1;
+    if (int_decim_ > 0) {
+        // Ultra-fast integer decimation path (e.g. 48 kHz -> 16 kHz): zero trig/Bessel per sample.
+        int          center = static_cast<int>(std::llround(phase_)) + k_half_taps;
+        const float* coeff  = poly_table_.data();
+        const float* hist   = history_.data();
+        while (center <= max_center_i) {
+            const float* src = hist + (center - k_half_taps + 1);
+            float        acc = 0.0f;
+            for (int idx = 0; idx < k_taps; ++idx) {
+                acc += src[idx] * coeff[idx];
+            }
+            out.push_back(std::clamp(acc, -1.0f, 1.0f));
+            center += int_decim_;
+        }
+        const std::size_t consumed = (history_.size() > static_cast<std::size_t>(k_taps))
+            ? history_.size() - static_cast<std::size_t>(k_taps)
+            : 0;
+        if (consumed > 0) {
+            history_.erase(history_.begin(), history_.begin() + static_cast<std::ptrdiff_t>(consumed));
+            center -= static_cast<int>(consumed);
+        }
+        phase_ = static_cast<double>(center - k_half_taps);
+        return;
+    }
 
     double       pos        = phase_ + static_cast<double>(k_half_taps);
-    const double max_center = static_cast<double>(history_.size() - static_cast<std::size_t>(k_half_taps) - 1);
+    const double max_center = static_cast<double>(max_center_i);
+    const float* hist       = history_.data();
+    const float* tbl        = poly_table_.data();
 
     while (pos <= max_center) {
         const int    center = static_cast<int>(std::floor(pos));
         const double frac   = pos - static_cast<double>(center);
-        double       acc    = 0.0;
-        double       wsum   = 0.0;
+        const double fphase = frac * static_cast<double>(k_phases);
+        const int    p0     = std::clamp(static_cast<int>(fphase), 0, k_phases - 1);
+        const float  alpha  = static_cast<float>(fphase - static_cast<double>(p0));
+        const float  om_a   = 1.0f - alpha;
 
-        for (int k = -k_half_taps + 1; k <= k_half_taps; ++k) {
-            const double d = static_cast<double>(k) - frac;
-            const double n = d / static_cast<double>(k_half_taps);
-            if (std::abs(n) >= 1.0) { continue; }
-            const double win = bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - n * n))) * inv_i0;
-            const double w   = sinc(d * cutoff) * win * cutoff;
-            acc += static_cast<double>(history_[static_cast<std::size_t>(center + k)]) * w;
-            wsum += w;
+        const float* row0 = tbl + static_cast<std::size_t>(p0 * k_taps);
+        const float* row1 = row0 + k_taps;
+        const float* src  = hist + (center - k_half_taps + 1);
+
+        float acc = 0.0f;
+        for (int idx = 0; idx < k_taps; ++idx) {
+            acc += src[idx] * (row0[idx] * om_a + row1[idx] * alpha);
         }
-        const float sample = (wsum > 1e-9) ? static_cast<float>(acc / wsum) : 0.0f;
-        out.push_back(std::clamp(sample, -1.0f, 1.0f));
+        out.push_back(std::clamp(acc, -1.0f, 1.0f));
         pos += step_;
     }
 
-    const std::size_t consumed = (history_.size() > static_cast<std::size_t>(k_half_taps * 2))
-        ? history_.size() - static_cast<std::size_t>(k_half_taps * 2)
+    const std::size_t consumed = (history_.size() > static_cast<std::size_t>(k_taps))
+        ? history_.size() - static_cast<std::size_t>(k_taps)
         : 0;
     if (consumed > 0) {
         history_.erase(history_.begin(), history_.begin() + static_cast<std::ptrdiff_t>(consumed));
         pos -= static_cast<double>(consumed);
     }
     phase_ = pos - static_cast<double>(k_half_taps);
-    (void)prev_hist;
 }
 
 LevelMetrics measure_levels(std::span<const float> samples) noexcept

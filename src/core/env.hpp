@@ -21,6 +21,8 @@ struct EnvConfig {
     std::string openai_compat_base_url;
     std::string openai_compat_api_key;
     std::string openai_compat_model;
+
+    std::string deepl_api_key;
 };
 
 [[nodiscard]] EnvConfig   load_env(std::string_view explicit_path = {});

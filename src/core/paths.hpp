@@ -18,6 +18,7 @@ namespace vrctt::core::paths {
 // Large model/runtime cache root (%LOCALAPPDATA%\VRC-RTT\models or <exe_dir>\models).
 [[nodiscard]] std::string models_dir();
 [[nodiscard]] std::string llama_runtime_dir();
+[[nodiscard]] std::string sherpa_runtime_dir();
 [[nodiscard]] std::string logs_dir();
 [[nodiscard]] std::string sessions_dir();
 

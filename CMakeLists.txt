@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 project(vrc_rtt
     VERSION 0.1.0
     DESCRIPTION "Real-time multi-language VRChat voice translator on Strata"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 if(NOT WIN32)
