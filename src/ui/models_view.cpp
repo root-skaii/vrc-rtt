@@ -17,8 +17,7 @@ namespace {
 
 bool is_dedicated_mt_model(std::string_view id) noexcept
 {
-    return id.starts_with("plamo-") || id.starts_with("hymt-") || id.starts_with("hymt3-") ||
-           id.starts_with("translategemma-") || id.starts_with("seed-x-") || id.starts_with("tower-");
+    return id.starts_with("plamo-") || id.starts_with("hymt3-");
 }
 
 bool matches_model_query(const core::ModelCatalogEntry& e, std::string_view folded_q)
@@ -108,9 +107,10 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
 
             ui.text_wrapped_colored(
                 (local_rt_installed && local_llm_installed) ? pal.accent_hover : pal.text_dim,
-                std::format("Local GGUF: {} ({}, {})  ·  Active Translator: {}",
+                std::format("Local GGUF: {} ({}, {})  ·  Translator: {}  ·  TTS: {}",
                             llm_name, llm_hw, llm_rt_state,
-                            core::provider_display_name(settings_.primary_provider)));
+                            core::provider_display_name(settings_.primary_provider),
+                            snap.tts_backend_label));
 
             if (auto r = ui.row({col_weight(1.0f), col_fixed(236.0f)}, tokens::space_md, valign::center)) {
                 {
@@ -153,6 +153,9 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                 (entry.kind == core::ModelKind::whisper_asr || entry.kind == core::ModelKind::silero_vad);
             const bool is_busy = is_downloading || is_extracting;
 
+            const bool needs_sherpa_tts_upgrade =
+                (entry.kind == core::ModelKind::sherpa_runtime && installed && !models_.sherpa_runtime_has_tts());
+
             if (auto r = ui.row({col_weight(1.0f), col_fixed(176.0f)}, tokens::space_md, valign::center)) {
                 if (auto h = ui.hstack("##m_title", {.gap = tokens::space_sm, .align_y = valign::center})) {
                     {
@@ -183,6 +186,8 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                             ui.badge(is_other_slot_active ? "Active (Both)" : "Active", toast_kind::success);
                         } else if (is_other_slot_active && installed && !other_slot_label.empty()) {
                             ui.badge(other_slot_label, toast_kind::info);
+                        } else if (needs_sherpa_tts_upgrade) {
+                            ui.badge("No TTS", toast_kind::warning);
                         } else if (installed) {
                             ui.badge("Installed", toast_kind::info);
                         } else if (is_recommended) {
@@ -227,6 +232,8 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
 
                 ui.row_next();
 
+                auto begin_download = [&] { queue_model_download(entry); };
+
                 if (is_downloading) {
                     ui.set_next_item_width(106.0f);
                     ui.set_next_item_align(halign::right);
@@ -248,6 +255,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         (entry.kind == core::ModelKind::whisper_asr ||
                          entry.kind == core::ModelKind::local_llm_gguf ||
                          entry.kind == core::ModelKind::silero_vad ||
+                         entry.kind == core::ModelKind::tts_model ||
                          entry.kind == core::ModelKind::audio_enhancer);
                     if (has_primary) {
                         if (auto br = ui.row({col_weight(1.0f), col_weight(1.0f)}, tokens::space_sm)) {
@@ -272,6 +280,23 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                                 ui.open_modal("Delete Model");
                             }
                         }
+                    } else if (needs_sherpa_tts_upgrade) {
+                        if (auto br = ui.row({col_weight(1.0f), col_weight(1.0f)}, tokens::space_sm)) {
+                            ui.set_next_item_align(halign::stretch);
+                            if (p.icon_btn(glyph::download, "Upgrade", button_variant::primary)) {
+                                coord_.unload_sherpa_runtime();
+                                begin_download();
+                            }
+                            if (ui.item_hovered()) {
+                                ui.tooltip("Replace legacy -no-tts-lib runtime with full TTS-enabled Sherpa-ONNX (~8.2 MB)");
+                            }
+                            ui.row_next();
+                            ui.set_next_item_align(halign::stretch);
+                            if (p.icon_btn(glyph::trash, "Delete", button_variant::danger)) {
+                                pending_delete_id_ = entry.id;
+                                ui.open_modal("Delete Model");
+                            }
+                        }
                     } else {
                         ui.set_next_item_width(106.0f);
                         ui.set_next_item_align(halign::right);
@@ -286,16 +311,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                     ui.set_next_item_align(halign::right);
                     auto d = ui.disabled_if(is_busy || block_sibling_rt);
                     if (p.icon_btn(glyph::download, "Download", button_variant::primary)) {
-                        const std::string id_copy = entry.id;
-                        const auto        k       = entry.kind;
-                        (void)models_.start_download(
-                            id_copy,
-                            win_.waker(),
-                            [this, k](std::string finished_id, bool ok) {
-                                if (!ok) { return; }
-                                const std::lock_guard lock{finished_dl_mu_};
-                                finished_downloads_.push_back({std::move(finished_id), k});
-                            });
+                        begin_download();
                     }
                     if (block_sibling_rt && ui.item_hovered()) {
                         ui.tooltip("Wait for or cancel the active llama-server download first");
@@ -332,7 +348,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                 if (!sherpa_rt_installed) {
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_wrapped_colored(pal.warning,
-                                            "Install Sherpa-ONNX Audio Runtime in Section 4 below to activate TEN VAD or GTCRN.");
+                                            "Install Sherpa-ONNX Audio Runtime in Section 5 below to activate TEN VAD or GTCRN.");
                 }
                 for (std::size_t k = 0; k < optional_audio.size(); ++k) {
                     const std::size_t idx = optional_audio[k];
@@ -343,7 +359,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                     draw_model_row(idx, act, false, {}, false, k + 1 < optional_audio.size(), [&] {
                         if (!sherpa_rt_installed) {
                             ui.toast("Sherpa-ONNX Runtime Required",
-                                     "Download Sherpa-ONNX Audio Runtime in Section 4 below first.",
+                                     "Download Sherpa-ONNX Audio Runtime in Section 5 below first.",
                                      toast_kind::warning, 4.0f);
                             return;
                         }
@@ -438,7 +454,7 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                         draw_model_row(idx, slot_act, other_act, other_lbl, rec, k + 1 < ordered.size(), [&] {
                             if (e.id.starts_with("sherpa-") && !sherpa_rt_installed) {
                                 ui.toast("Sherpa-ONNX Runtime Required",
-                                         "Download Sherpa-ONNX Audio Runtime in Section 4 below first.",
+                                         "Download Sherpa-ONNX Audio Runtime in Section 5 below first.",
                                          toast_kind::warning, 4.0f);
                                 return;
                             }
@@ -532,13 +548,107 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
             }
         }
 
-        // 5. Local Engine Runtimes (llama-server & Sherpa-ONNX)
-        if (auto card = p.card("4. Local Engine Runtimes (llama-server & Sherpa-ONNX)", glyph::desktop)) {
+        // 4. Local Voice / TTS Models (Sherpa-ONNX CPU)
+        if (auto card = p.card("4. Local Voice / TTS Models (Sherpa-ONNX CPU)", glyph::speaker)) {
+            const auto&       tts_lang      = (settings_.tts_direction == 1) ? tg_lang : my_lang;
+            const std::string rec_tts_id    = models_.resolve_tts_model(tts_lang.code, {});
+            const std::string active_tts_id = models_.resolve_tts_model(tts_lang.code, settings_.tts_sherpa_model_id);
+            const std::string tts_q         = core::text::to_lower_ascii(core::text::trim(models_tts_search_));
+
+            std::vector<std::size_t> tts_models;
+            std::size_t              total_tts = 0;
+            for (std::size_t i = 0; i < models_.catalog().size(); ++i) {
+                const auto& e = models_.catalog()[i];
+                if (e.kind != core::ModelKind::tts_model) { continue; }
+                ++total_tts;
+                const bool compat = e.supports_language(tts_lang.code) ||
+                                    (tts_lang.code == "zh-tw" && e.supports_language("zh"));
+                if (models_tts_filter_ == 1 && !compat) { continue; }
+                if (models_tts_filter_ == 2 && !models_.is_installed(e.id)) { continue; }
+                if (!matches_model_query(e, tts_q)) { continue; }
+                tts_models.push_back(i);
+            }
+            std::stable_sort(tts_models.begin(), tts_models.end(), [&](std::size_t a, std::size_t b) {
+                const auto& ea = models_.catalog()[a];
+                const auto& eb = models_.catalog()[b];
+                const bool  ra = (ea.id == rec_tts_id);
+                const bool  rb = (eb.id == rec_tts_id);
+                if (ra != rb) { return ra; }
+                const bool ca = ea.supports_language(tts_lang.code);
+                const bool cb = eb.supports_language(tts_lang.code);
+                return ca && !cb;
+            });
+
+            if (auto r = ui.row({col_weight(1.0f), col_fixed(224.0f)}, tokens::space_sm, valign::center)) {
+                ui.set_next_item_width(-1.0f);
+                (void)ui.search_input("##tts_search", models_tts_search_, "Search local TTS..");
+                ui.row_next();
+                ui.set_next_item_width(-1.0f);
+                (void)ui.segmented("##tts_flt", {"All", "Compatible", "Installed"}, models_tts_filter_);
+            }
+
             {
                 auto cf = ui.with_font(fonts_.caption);
                 ui.text_wrapped_colored(
                     pal.text_dim,
-                    "llama-server powers offline GGUF translators & Qwen3-ASR; Sherpa-ONNX powers TEN VAD, GTCRN denoiser, SenseVoice, Parakeet JA & Moonshine.");
+                    std::format("Self-contained CPU neural TTS (0 VRAM) · Recommended for {}: {} · {}/{} shown",
+                                tts_lang.name, friendly_name(rec_tts_id), tts_models.size(), total_tts));
+            }
+            if (!models_.sherpa_runtime_has_tts()) {
+                auto cf = ui.with_font(fonts_.caption);
+                ui.text_wrapped_colored(
+                    pal.warning,
+                    models_.is_installed("sherpa-runtime")
+                        ? "Installed Sherpa runtime is built with -no-tts. Click Upgrade in Section 5 or Auto-Setup in Settings."
+                        : "Install Sherpa-ONNX Audio Runtime in Section 5 below (or click Auto-Setup in Settings).");
+            }
+
+            if (auto sc = ui.child("##tts_scroll_list", {0.0f, k_fixed_list_h}, child_flags::frame)) {
+                if (tts_models.empty()) {
+                    auto cf = ui.with_font(fonts_.caption);
+                    ui.text_dim("No local TTS models match the current search or filter.");
+                } else {
+                    for (std::size_t k = 0; k < tts_models.size(); ++k) {
+                        const std::size_t idx = tts_models[k];
+                        const auto&       e   = models_.catalog()[idx];
+                        const bool        act = (settings_.tts_provider == 4) &&
+                                                (e.id == active_tts_id || e.id == settings_.tts_sherpa_model_id);
+                        const bool        rec = (e.id == rec_tts_id);
+                        draw_model_row(idx, act, false, {}, rec, k + 1 < tts_models.size(), [&] {
+                            if (!models_.is_installed("sherpa-runtime")) {
+                                ui.toast("Sherpa-ONNX Runtime Required",
+                                         "Download Sherpa-ONNX Audio Runtime in Section 5 below first.",
+                                         toast_kind::warning, 4.0f);
+                                return;
+                            }
+                            if (!models_.sherpa_runtime_has_tts()) {
+                                ui.toast("Sherpa Runtime Upgrade Required",
+                                         "Click Upgrade on Sherpa-ONNX Runtime in Section 5 below for local TTS.",
+                                         toast_kind::warning, 4.0f);
+                                return;
+                            }
+                            settings_.tts_sherpa_model_id = e.id;
+                            settings_.tts_provider        = 4;
+                            settings_.tts_voice.clear();
+                            settings_.save_current_pair_profile();
+                            (void)settings_.save(core::paths::settings_file());
+                            coord_.sync_language_and_tts();
+                            ui.toast("Local TTS Selected",
+                                     std::format("{} activated (CPU neural TTS)", e.name),
+                                     toast_kind::success, 3.0f);
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Local Engine Runtimes (llama-server & Sherpa-ONNX)
+        if (auto card = p.card("5. Local Engine Runtimes (llama-server & Sherpa-ONNX)", glyph::desktop)) {
+            {
+                auto cf = ui.with_font(fonts_.caption);
+                ui.text_wrapped_colored(
+                    pal.text_dim,
+                    "llama-server powers offline GGUF translators & Qwen3-ASR; Sherpa-ONNX powers local TTS, TEN VAD, GTCRN denoiser, SenseVoice, Parakeet JA & Moonshine.");
             }
             ui.separator();
 

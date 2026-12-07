@@ -200,7 +200,8 @@ TranslationResult TranslationRouter::try_local(
     const core::Settings&                           settings,
     const core::Glossary&                           glossary,
     const std::function<void(std::string_view acc)>& on_partial_text,
-    std::atomic<bool>*                              cancel_flag)
+    std::atomic<bool>*                              cancel_flag,
+    const std::function<void(std::string_view txt)>& on_translation_ready)
 {
     TranslationResult out;
     const std::string exe  = models_.llama_server_exe_path();
@@ -244,7 +245,7 @@ TranslationResult TranslationRouter::try_local(
                                settings.active_local_llm_id.find("-2b-") != std::string::npos ||
                                settings.active_local_llm_id.starts_with("tiny-aya-"));
 
-    return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag);
+    return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
 }
 
 TranslationResult TranslationRouter::translate_with_provider(
@@ -254,7 +255,8 @@ TranslationResult TranslationRouter::translate_with_provider(
     const core::EnvConfig&                          env,
     const core::Glossary&                           glossary,
     const std::function<void(std::string_view acc)>& on_partial_text,
-    std::atomic<bool>*                              cancel_flag)
+    std::atomic<bool>*                              cancel_flag,
+    const std::function<void(std::string_view txt)>& on_translation_ready)
 {
     switch (provider) {
     case core::TranslatorProvider::google_free:
@@ -264,7 +266,7 @@ TranslationResult TranslationRouter::translate_with_provider(
         return run_deepl_translation(req, settings, env.deepl_api_key, cancel_flag);
 
     case core::TranslatorProvider::local_llm:
-        return try_local(req, settings, glossary, on_partial_text, cancel_flag);
+        return try_local(req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
 
     case core::TranslatorProvider::dashscope_qwen_mt: {
         const std::string model = env.dashscope_mt_model.empty() ? std::string{"qwen-mt-flash"} : env.dashscope_mt_model;
@@ -282,7 +284,7 @@ TranslationResult TranslationRouter::translate_with_provider(
             r.error       = "DASHSCOPE_API_KEY not configured in Providers";
             return r;
         }
-        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag);
+        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
     }
 
     case core::TranslatorProvider::dashscope_qwen: {
@@ -301,7 +303,7 @@ TranslationResult TranslationRouter::translate_with_provider(
             r.error       = "DASHSCOPE_API_KEY not configured in Providers";
             return r;
         }
-        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag);
+        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
     }
 
     case core::TranslatorProvider::custom_openai: {
@@ -318,7 +320,7 @@ TranslationResult TranslationRouter::translate_with_provider(
             r.error       = "Custom OpenAI Base URL or Model not configured in Providers";
             return r;
         }
-        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag);
+        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
     }
 
     case core::TranslatorProvider::opencode:
@@ -337,7 +339,7 @@ TranslationResult TranslationRouter::translate_with_provider(
             r.error       = "OPENCODE_API_KEY not configured in Providers";
             return r;
         }
-        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag);
+        return run_openai_compat_translation(ep, req, settings, glossary, on_partial_text, cancel_flag, on_translation_ready);
     }
     }
 }
@@ -348,7 +350,8 @@ TranslationResult TranslationRouter::translate(
     const core::EnvConfig&                          env,
     const core::Glossary&                           glossary,
     const std::function<void(std::string_view acc)>& on_partial_text,
-    std::atomic<bool>*                              cancel_flag)
+    std::atomic<bool>*                              cancel_flag,
+    const std::function<void(std::string_view txt)>& on_translation_ready)
 {
     const std::string_view trimmed = core::text::trim(req.source_text);
     const bool             cacheable = settings.translation_cache_enabled && !trimmed.empty() &&
@@ -369,7 +372,7 @@ TranslationResult TranslationRouter::translate(
         }
     }
 
-    auto r = translate_with_provider(settings.primary_provider, req, settings, env, glossary, on_partial_text, cancel_flag);
+    auto r = translate_with_provider(settings.primary_provider, req, settings, env, glossary, on_partial_text, cancel_flag, on_translation_ready);
     if (r.ok) {
         if (cacheable) {
             cache_.put(cache_key, {r.translation, r.reading_or_check, r.engine_used, std::chrono::steady_clock::now()});
@@ -394,7 +397,7 @@ TranslationResult TranslationRouter::translate(
 
     core::log::warn("LLM", "{} unavailable ({}), falling back to {}",
                     r.engine_used, r.error, core::provider_short_name(fb_prov));
-    auto fb = translate_with_provider(fb_prov, req, settings, env, glossary, on_partial_text, cancel_flag);
+    auto fb = translate_with_provider(fb_prov, req, settings, env, glossary, on_partial_text, cancel_flag, on_translation_ready);
     if (fb.ok) { return fb; }
     return (r.error.find("not configured") != std::string::npos && !fb.error.empty()) ? fb : r;
 }

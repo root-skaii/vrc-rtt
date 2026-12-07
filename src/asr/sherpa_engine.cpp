@@ -43,6 +43,13 @@ struct SherpaApi {
     decltype(&SherpaOnnxDecodeOfflineStream)           stream_decode{};
     decltype(&SherpaOnnxGetOfflineStreamResult)        stream_result{};
     decltype(&SherpaOnnxDestroyOfflineRecognizerResult) result_destroy{};
+
+    decltype(&SherpaOnnxCreateOfflineTts)               tts_create{};
+    decltype(&SherpaOnnxDestroyOfflineTts)              tts_destroy{};
+    decltype(&SherpaOnnxOfflineTtsSampleRate)           tts_sample_rate{};
+    decltype(&SherpaOnnxOfflineTtsNumSpeakers)          tts_num_speakers{};
+    decltype(&SherpaOnnxOfflineTtsGenerateWithConfig)   tts_generate_cfg{};
+    decltype(&SherpaOnnxDestroyOfflineTtsGeneratedAudio) tts_destroy_audio{};
 };
 
 std::mutex g_sherpa_mu;
@@ -103,6 +110,14 @@ bool ensure_sherpa_loaded(std::string_view dll_path, std::string* err_out)
     (void)resolve_fn(mod, "SherpaOnnxOfflineSpeechDenoiserRun", g_sherpa.sd_run);
     (void)resolve_fn(mod, "SherpaOnnxDestroyDenoisedAudio", g_sherpa.sd_free_audio);
 
+    // Optional OfflineTts exports (stubbed in -no-tts-lib, active in full -lib runtime)
+    (void)resolve_fn(mod, "SherpaOnnxCreateOfflineTts", g_sherpa.tts_create);
+    (void)resolve_fn(mod, "SherpaOnnxDestroyOfflineTts", g_sherpa.tts_destroy);
+    (void)resolve_fn(mod, "SherpaOnnxOfflineTtsSampleRate", g_sherpa.tts_sample_rate);
+    (void)resolve_fn(mod, "SherpaOnnxOfflineTtsNumSpeakers", g_sherpa.tts_num_speakers);
+    (void)resolve_fn(mod, "SherpaOnnxOfflineTtsGenerateWithConfig", g_sherpa.tts_generate_cfg);
+    (void)resolve_fn(mod, "SherpaOnnxDestroyOfflineTtsGeneratedAudio", g_sherpa.tts_destroy_audio);
+
     if (!ok) {
         ::FreeLibrary(mod);
         g_sherpa.load_error = "sherpa-onnx-c-api.dll is missing required v2.x exports";
@@ -157,6 +172,38 @@ void unload_sherpa_runtime_dll() noexcept
     g_sherpa = SherpaApi{};
 }
 
+bool acquire_sherpa_tts_api(std::string_view dll_path, SherpaTtsApi& out, std::string* err_out)
+{
+    out = SherpaTtsApi{};
+    if (!ensure_sherpa_loaded(dll_path, err_out)) {
+        return false;
+    }
+    const std::lock_guard lock{g_sherpa_mu};
+    const std::string     lo_path = core::text::to_lower_ascii(g_sherpa.dll_path);
+    if (lo_path.find("-no-tts") != std::string::npos) {
+        if (err_out) {
+            *err_out = "Installed Sherpa-ONNX runtime is `-no-tts-lib`. Click Upgrade in Models -> Section 4 to enable local TTS.";
+        }
+        return false;
+    }
+    if (!g_sherpa.tts_create || !g_sherpa.tts_destroy || !g_sherpa.tts_sample_rate ||
+        !g_sherpa.tts_num_speakers || !g_sherpa.tts_generate_cfg || !g_sherpa.tts_destroy_audio) {
+        if (err_out) {
+            *err_out = "Loaded sherpa-onnx-c-api.dll is missing OfflineTts exports.";
+        }
+        return false;
+    }
+    out.create_tts = reinterpret_cast<const void* (*)(const void*)>(g_sherpa.tts_create);
+    out.destroy_tts = reinterpret_cast<void (*)(const void*)>(g_sherpa.tts_destroy);
+    out.sample_rate = reinterpret_cast<std::int32_t (*)(const void*)>(g_sherpa.tts_sample_rate);
+    out.num_speakers = reinterpret_cast<std::int32_t (*)(const void*)>(g_sherpa.tts_num_speakers);
+    out.generate_with_config =
+        reinterpret_cast<const void* (*)(const void*, const char*, const void*, void*, void*)>(
+            g_sherpa.tts_generate_cfg);
+    out.destroy_audio = reinterpret_cast<void (*)(const void*)>(g_sherpa.tts_destroy_audio);
+    return true;
+}
+
 SherpaAsrKind classify_sherpa_asr_id(std::string_view model_id) noexcept
 {
     if (model_id.find("sensevoice") != std::string_view::npos ||
@@ -186,6 +233,16 @@ std::string normalize_sherpa_lang_code(std::string_view raw_lang)
     if (s == "yue" || s == "cmn" || s == "zh-cn") { return "zh"; }
     if (s == "nospeech" || s == "unknown" || s == "auto") { return {}; }
     return s;
+}
+
+std::string_view normalize_sensevoice_lang(std::string_view iso_code) noexcept
+{
+    if (iso_code == "zh" || iso_code == "zh-tw" || iso_code == "zh-cn" || iso_code == "cmn") { return "zh"; }
+    if (iso_code == "ja")  { return "ja"; }
+    if (iso_code == "ko")  { return "ko"; }
+    if (iso_code == "en")  { return "en"; }
+    if (iso_code == "yue") { return "yue"; }
+    return "auto";
 }
 
 // ---------------------------------------------------------------------------
@@ -373,12 +430,19 @@ bool SherpaAsrEngine::load_model(std::string_view sherpa_dll_path,
                                  std::string_view model_dir,
                                  std::string_view model_id,
                                  int              n_threads,
-                                 std::string*     err_out)
+                                 std::string*     err_out,
+                                 std::string_view language)
 {
+    const SherpaAsrKind kind     = classify_sherpa_asr_id(model_id);
+    const std::string   eff_lang = (kind == SherpaAsrKind::sense_voice)
+        ? std::string{normalize_sensevoice_lang(language)}
+        : std::string{};
+
     const std::lock_guard load_lock{load_mu_};
     {
         const std::lock_guard lock{mu_};
-        if (model_loaded_.load(std::memory_order_acquire) && model_dir_ == model_dir && model_id_ == model_id) {
+        if (model_loaded_.load(std::memory_order_acquire) && model_dir_ == model_dir &&
+            model_id_ == model_id && loaded_lang_ == eff_lang) {
             return true;
         }
     }
@@ -395,7 +459,6 @@ bool SherpaAsrEngine::load_model(std::string_view sherpa_dll_path,
         return false;
     }
 
-    const SherpaAsrKind kind = classify_sherpa_asr_id(model_id);
     if (kind == SherpaAsrKind::unknown) {
         if (err_out) { *err_out = "Unsupported Sherpa-ONNX ASR model family: " + std::string{model_id}; }
         return false;
@@ -428,7 +491,7 @@ bool SherpaAsrEngine::load_model(std::string_view sherpa_dll_path,
             return false;
         }
         cfg.model_config.sense_voice.model    = f1.c_str();
-        cfg.model_config.sense_voice.language = "auto";
+        cfg.model_config.sense_voice.language = eff_lang.c_str();
         cfg.model_config.sense_voice.use_itn  = 1;
     } else if (kind == SherpaAsrKind::parakeet || kind == SherpaAsrKind::gigaam) {
         f1 = find_file_matching(model_dir, "encoder", ".onnx", "int8");
@@ -474,6 +537,7 @@ bool SherpaAsrEngine::load_model(std::string_view sherpa_dll_path,
         prev = std::exchange(rec_, nullptr);
         model_dir_.clear();
         model_id_.clear();
+        loaded_lang_.clear();
     }
     if (prev != nullptr && g_sherpa.loaded) {
         g_sherpa.asr_destroy(static_cast<const SherpaOnnxOfflineRecognizer*>(prev));
@@ -488,13 +552,19 @@ bool SherpaAsrEngine::load_model(std::string_view sherpa_dll_path,
 
     {
         const std::lock_guard lock{mu_};
-        rec_       = next;
-        kind_      = kind;
-        model_dir_ = std::string{model_dir};
-        model_id_  = std::string{model_id};
+        rec_         = next;
+        kind_        = kind;
+        model_dir_   = std::string{model_dir};
+        model_id_    = std::string{model_id};
+        loaded_lang_ = eff_lang;
         model_loaded_.store(true, std::memory_order_release);
     }
-    core::log::info("ASR", "Sherpa-ONNX ASR ready ({}, threads={})", model_id, cfg.model_config.num_threads);
+    if (!eff_lang.empty()) {
+        core::log::info("ASR", "Sherpa-ONNX ASR ready ({}, lang={}, threads={})",
+                        model_id, eff_lang, cfg.model_config.num_threads);
+    } else {
+        core::log::info("ASR", "Sherpa-ONNX ASR ready ({}, threads={})", model_id, cfg.model_config.num_threads);
+    }
     return true;
 }
 
@@ -508,6 +578,7 @@ void SherpaAsrEngine::unload_model()
         old = std::exchange(rec_, nullptr);
         model_dir_.clear();
         model_id_.clear();
+        loaded_lang_.clear();
         kind_ = SherpaAsrKind::unknown;
     }
     if (old != nullptr && g_sherpa.loaded) {
@@ -570,6 +641,10 @@ TranscribeResult SherpaAsrEngine::transcribe(const TranscribeRequest& req)
             out.text = std::string{core::text::trim(core::text::sanitize_utf8(r->text))};
         }
         if (r->lang != nullptr && r->lang[0] != '\0') {
+            const std::string raw_lang_lo = core::text::to_lower_ascii(core::text::trim(r->lang));
+            if (raw_lang_lo.find("nospeech") != std::string::npos) {
+                out.avg_no_speech_prob = 1.0f;
+            }
             out.detected_language = normalize_sherpa_lang_code(r->lang);
         }
         // SenseVoice event tag filter: if audio is pure BGM/Applause/Laughter with empty text, treat as non-speech.

@@ -86,24 +86,20 @@ std::string resolve_special_url(std::string_view token)
                                         "cudart-llama-", "win-cuda-13.", "-x64.zip");
     }
     if (token == "github://k2-fsa/sherpa-onnx/win-x64-shared") {
-        // Prefer the lean `-no-tts-lib` bundle (~8 MB) containing just the C API + ONNX Runtime DLLs.
-        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
-                                              "sherpa-onnx-", "win-x64-shared-MT-Release-no-tts-lib", ".tar.bz2");
-            !u.empty()) {
-            return u;
+        // Full TTS-enabled bundle (~8.15 MB): C API + ONNX Runtime DLLs for TTS (Supertonic/Kokoro/VITS/Matcha) + ASR/VAD/GTCRN.
+        // Match exact suffix so we never accidentally pick `-no-tts` builds.
+        constexpr std::string_view k_repo = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest";
+        for (const std::string_view suffix : {
+                 "win-x64-shared-MT-Release-lib.tar.bz2",
+                 "win-x64-shared-MT-Release.tar.bz2",
+                 "win-x64-shared-MD-Release-lib.tar.bz2",
+                 "win-x64-shared-MD-Release.tar.bz2",
+             }) {
+            if (auto u = resolve_github_asset_url(k_repo, "sherpa-onnx-", {}, suffix); !u.empty()) {
+                return u;
+            }
         }
-        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
-                                              "sherpa-onnx-", "win-x64-shared-MT-Release-lib", ".tar.bz2");
-            !u.empty()) {
-            return u;
-        }
-        if (auto u = resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
-                                              "sherpa-onnx-", "win-x64-shared-MT-Release", ".tar.bz2");
-            !u.empty()) {
-            return u;
-        }
-        return resolve_github_asset_url("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
-                                        "sherpa-onnx-", "win-x64-shared-MD-Release-no-tts-lib", ".tar.bz2");
+        return {};
     }
     return std::string{token};
 }
@@ -121,64 +117,41 @@ ModelManager::ModelManager()
         {
             "silero-vad-v6",
             "Silero VAD v6.2.0",
-            "REQUIRED (~864 KB)",
-            "Fast neural Voice Activity Detection to prevent silence hallucinations (zero extra runtime).",
+            "RECOMMENDED (~864 KB)",
+            "Fastest & cleanest neural Voice Activity Detection (~0.003x RTF CPU, 0% noise false positives, zero extra runtime).",
             ModelKind::silero_vad,
             "ggml-silero-v6.2.0.bin",
             "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
             {}, {},
             885098,
             true, true, true,
+            {},
         },
         {
             "ten-vad",
-            "TEN VAD (16 ms Low-Latency)",
-            "FASTER VAD (~324 KB)",
-            "Modern 16 ms neural VAD (~30-48% lower CPU & faster speech-end detection than Silero; requires Sherpa-ONNX runtime).",
+            "TEN VAD (16 ms Alternative)",
+            "ALT VAD (~324 KB)",
+            "Alternative 16 ms ONNX VAD (more sensitive on very quiet whispers, slightly higher CPU & noise false positives than Silero; requires Sherpa-ONNX).",
             ModelKind::silero_vad,
             "ten-vad.onnx",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/ten-vad.onnx",
             {}, {},
             332211ULL,
             false, false, false,
+            {},
         },
         {
             "gtcrn-denoiser",
             "GTCRN Neural Speech Denoiser",
-            "NEURAL MIC (~523 KB)",
-            "Optional ~48K-param neural denoiser (~0.09x RTF CPU) for loud keyboard/fan mics (requires Sherpa-ONNX runtime).",
+            "HEAVY DENOISE (~523 KB)",
+            "Optional neural mic denoiser (~0.07x RTF CPU; adds ~200-500 ms per utterance) for very loud mechanical keyboards/fans (requires Sherpa-ONNX).",
             ModelKind::audio_enhancer,
             "gtcrn_simple.onnx",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
             {}, {},
             535638ULL,
             false, false, false,
-        },
-        {
-            "kotoba-whisper-v2.0-f16",
-            "Kotoba-Whisper v2.0 (FP16)",
-            "BEST JA (~1.42 GB)",
-            "Full-precision ReazonSpeech Japanese specialist; sharper JA phrasing than Q5_0 (~1.8 GB VRAM).",
-            ModelKind::whisper_asr,
-            "ggml-kotoba-whisper-v2.0.bin",
-            "https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0.bin",
-            {}, {},
-            1519521155ULL,
-            false, false, false,
-            "ja",
-        },
-        {
-            "kotoba-whisper-v2.0-q5_0",
-            "Kotoba-Whisper v2.0 (Q5_0)",
-            "LIGHT JA (~513 MB)",
-            "Distilled 2-layer ReazonSpeech JA model; fast on clean speech, may clip quiet VRChat endings.",
-            ModelKind::whisper_asr,
-            "ggml-kotoba-whisper-v2.0-q5_0.bin",
-            "https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin",
-            {}, {},
-            537819875ULL,
-            false, false, false,
-            "ja",
+            {},
         },
         {
             "whisper-medium-en-q5_0",
@@ -285,19 +258,6 @@ ModelManager::ModelManager()
             "ru,en",
         },
         {
-            "sherpa-gigaam-v3-ru",
-            "GigaAM-v3 Russian Punctuated (ONNX INT8)",
-            "PURE CPU RU (~162 MB)",
-            "Sber Conformer RNN-T dedicated Russian ASR with punctuation (strictly Cyrillic, 0 VRAM CPU via Sherpa-ONNX).",
-            ModelKind::whisper_asr,
-            "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
-            {}, {},
-            170197019ULL,
-            false, false, false,
-            "ru",
-        },
-        {
             "sherpa-parakeet-ja-int8",
             "Parakeet TDT-CTC 0.6B JA (ONNX INT8)",
             "FAST CPU JA (~467 MB)",
@@ -313,13 +273,13 @@ ModelManager::ModelManager()
         {
             "sherpa-sensevoice-int8",
             "SenseVoiceSmall CJK+EN (ONNX INT8)",
-            "ULTRA-FAST CJK (~155 MB)",
-            "Alibaba non-autoregressive ASR (JA/ZH/KO/EN, 0 VRAM CPU via Sherpa-ONNX); 10-17x faster than Whisper Small + BGM filtering.",
+            "BEST CPU CJK (~158 MB)",
+            "Alibaba 2025-09 non-autoregressive ASR (JA/ZH/KO/EN, ~230 ms 0-VRAM CPU via Sherpa-ONNX); matches Whisper Turbo JA accuracy.",
             ModelKind::whisper_asr,
-            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
             {}, {},
-            163002883ULL,
+            165812000ULL,
             false, false, false,
             "ja,zh,zh-tw,ko,en",
         },
@@ -335,6 +295,32 @@ ModelManager::ModelManager()
             104162109ULL,
             false, false, false,
             "ja",
+        },
+        {
+            "sherpa-moonshine-ko",
+            "Moonshine v2 Tiny KO (ONNX INT8)",
+            "ULTRA-LIGHT CPU KO (~47 MB)",
+            "Useful Sensors variable-length Korean CPU ASR (~47 MB via Sherpa-ONNX); fast short-utterance recognition with 0 VRAM.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-moonshine-tiny-ko-quantized-2026-02-27.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-ko-quantized-2026-02-27.tar.bz2",
+            {}, {},
+            49200000ULL,
+            false, false, false,
+            "ko",
+        },
+        {
+            "sherpa-moonshine-zh",
+            "Moonshine v2 Base ZH (ONNX INT8)",
+            "LIGHT CPU ZH (~95 MB)",
+            "Useful Sensors variable-length Chinese CPU ASR (~95 MB via Sherpa-ONNX); fast short-utterance recognition with 0 VRAM.",
+            ModelKind::whisper_asr,
+            "sherpa-onnx-moonshine-base-zh-quantized-2026-02-27.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-zh-quantized-2026-02-27.tar.bz2",
+            {}, {},
+            99900000ULL,
+            false, false, false,
+            "zh,zh-tw",
         },
         {
             "sherpa-moonshine-en",
@@ -472,30 +458,6 @@ ModelManager::ModelManager()
             true, false, false,
         },
         {
-            "whisper-base-q5_1",
-            "Whisper Base (Q5_1)",
-            "ULTRA-LIGHT (~57 MB)",
-            "Fastest emergency CPU fallback (~57 MB).",
-            ModelKind::whisper_asr,
-            "ggml-base-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            {}, {},
-            59707625,
-            false, false, false,
-        },
-        {
-            "whisper-tiny-q5_1",
-            "Whisper Tiny (Q5_1)",
-            "INSTANT TEST (~31 MB)",
-            "Smallest 31 MB multilingual Whisper for instant smoke tests or ultra-low-end CPUs.",
-            ModelKind::whisper_asr,
-            "ggml-tiny-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
-            {}, {},
-            32152673ULL,
-            false, false, false,
-        },
-        {
             "llama-runtime-vulkan",
             "Local LLM Runtime (llama-server Vulkan)",
             "LOCAL ENGINE (~38 MB)",
@@ -548,13 +510,13 @@ ModelManager::ModelManager()
         {
             "sherpa-runtime",
             "Sherpa-ONNX Audio Runtime (Windows x64)",
-            "MODERN AUDIO (~8 MB)",
-            "Optional ONNX runtime DLLs enabling TEN VAD (16 ms), GTCRN neural denoiser, SenseVoiceSmall, Parakeet JA & Moonshine v2.",
+            "MODERN AUDIO + TTS (~8.2 MB)",
+            "ONNX runtime DLLs enabling local neural TTS (Supertonic/Kokoro/Piper), TEN VAD (16 ms), GTCRN denoiser, SenseVoiceSmall, Parakeet & Moonshine.",
             ModelKind::sherpa_runtime,
             "sherpa-onnx-win-x64-shared.tar.bz2",
             "github://k2-fsa/sherpa-onnx/win-x64-shared",
             {}, {},
-            8307815ULL,
+            8551938ULL,
             false, false, false,
         },
         {
@@ -679,30 +641,6 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
-            "hymt-1.8b-q4",
-            "HY-MT1.5 1.8B (Q4_K_M)",
-            "LEGACY MT (~1.06 GB)",
-            "Tencent 33-language translator (superseded by HY-MT3 1.8B).",
-            ModelKind::local_llm_gguf,
-            "HY-MT1.5-1.8B-Q4_K_M.gguf",
-            "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf",
-            {}, {},
-            1133080512ULL,
-            false, false, false,
-        },
-        {
-            "hymt-1.8b-q8",
-            "HY-MT1.5 1.8B (Q8_0)",
-            "SHARP TINY (~1.78 GB)",
-            "8-bit quantized Tencent 1.8B dedicated translator; higher accuracy than Q4 while staying lightweight.",
-            ModelKind::local_llm_gguf,
-            "HY-MT1.5-1.8B-Q8_0.gguf",
-            "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q8_0.gguf",
-            {}, {},
-            1908528288ULL,
-            false, false, false,
-        },
-        {
             "qwen3.5-0.8b-q4",
             "Qwen3.5 0.8B (Q4_K_M)",
             "ULTRA-LIGHT CPU (~508 MB)",
@@ -727,30 +665,6 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
-            "translategemma-4b-q4",
-            "TranslateGemma 4B IT (Q4_K_M)",
-            "BEST 8GB LOCAL (~2.32 GB)",
-            "Google dedicated 55-language translator; strong local quality sweet spot on 8 GB GPUs (~2.6 GB VRAM).",
-            ModelKind::local_llm_gguf,
-            "translategemma-4b-it.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/main/translategemma-4b-it.Q4_K_M.gguf",
-            {}, {},
-            2489909760ULL,
-            false, false, false,
-        },
-        {
-            "gemma-3-4b-it-q4",
-            "Gemma 3 4B IT (Q4_K_M)",
-            "NATURAL TONE (~2.32 GB)",
-            "Google Gemma 3 4B conversational model (140+ languages); natural spoken tone & context handling.",
-            ModelKind::local_llm_gguf,
-            "gemma-3-4b-it-Q4_K_M.gguf",
-            "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
-            {}, {},
-            2489894016ULL,
-            false, false, false,
-        },
-        {
             "qwen3.5-4b-q4",
             "Qwen3.5 4B (Q4_K_M)",
             "NEW CONVERSATIONAL (~2.55 GB)",
@@ -760,42 +674,6 @@ ModelManager::ModelManager()
             "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
             {}, {},
             2740937888ULL,
-            false, false, false,
-        },
-        {
-            "qwen3-4b-instruct-q4",
-            "Qwen3 4B Instruct 2507 (Q4_K_M)",
-            "CONVERSATIONAL (~2.33 GB)",
-            "Alibaba non-thinking 4B Instruct; strong casual slang, tone & context across languages (~2.8 GB VRAM).",
-            ModelKind::local_llm_gguf,
-            "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            {}, {},
-            2497281120ULL,
-            false, false, false,
-        },
-        {
-            "seed-x-ppo-7b-q4",
-            "Seed-X PPO 7B (Q4_K_M)",
-            "DEDICATED MT (~4.24 GB)",
-            "ByteDance RL-tuned 28-language translation specialist; punchy natural phrasing for CJK/EU pairs.",
-            ModelKind::local_llm_gguf,
-            "Seed-X-PPO-7B.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/Seed-X-PPO-7B-GGUF/resolve/main/Seed-X-PPO-7B.Q4_K_M.gguf",
-            {}, {},
-            4557582848ULL,
-            false, false, false,
-        },
-        {
-            "hymt-7b-q4",
-            "HY-MT1.5 7B (Q4_K_M)",
-            "MAX MT (~4.31 GB)",
-            "Tencent flagship 7B multilingual translator; top offline accuracy across 33+ languages (12+ GB VRAM or hybrid).",
-            ModelKind::local_llm_gguf,
-            "HY-MT1.5-7B-Q4_K_M.gguf",
-            "https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/main/HY-MT1.5-7B-Q4_K_M.gguf",
-            {}, {},
-            4624649312ULL,
             false, false, false,
         },
         {
@@ -811,28 +689,82 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
-            "tower-plus-9b-q4",
-            "Unbabel Tower-Plus 9B (Q4_K_M)",
-            "PRO MT (~5.37 GB)",
-            "Unbabel open-source 9B dedicated translation model; excels at nuanced EU & Asian language pairs.",
-            ModelKind::local_llm_gguf,
-            "Tower-Plus-9B.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/Tower-Plus-9B-GGUF/resolve/main/Tower-Plus-9B.Q4_K_M.gguf",
+            "tts-supertonic-3-int8",
+            "Supertonic 3 Multilingual TTS (INT8)",
+            "ALL-IN-ONE 24+ LANGS (~123 MB)",
+            "All-in-one CPU neural TTS for 24+ languages (EN, JA, KO, RU, EU, AR, HI, VI, TR, UK) with 10 voices (F1-F5/M1-M5), 44.1 kHz studio audio, sentence streaming & 0 VRAM.",
+            ModelKind::tts_model,
+            "sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
             {}, {},
-            5761058336ULL,
-            false, false, false,
+            128774318ULL,
+            true, true, true,
+            "en,ko,ja,ar,cs,da,de,el,es,fi,fr,hi,hu,id,it,nl,pl,pt,ro,ru,sv,tr,uk,vi",
         },
         {
-            "translategemma-12b-q4",
-            "TranslateGemma 12B IT (Q4_K_M)",
-            "ULTRA 12B (~6.80 GB)",
-            "Google flagship 12B dedicated 55-language translator; maximum offline quality (12+ GB VRAM or hybrid).",
-            ModelKind::local_llm_gguf,
-            "translategemma-12b-it.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/translategemma-12b-it-GGUF/resolve/main/translategemma-12b-it.Q4_K_M.gguf",
+            "tts-piper-zh-xiaoya",
+            "Piper XiaoYa Chinese (FP32 Fast)",
+            "FASTEST ZH (~58 MB)",
+            "Ultra-fast (~297 ms, 0.07x RTF) clean FP32 Mandarin female voice (zero INT8 hiss) with built-in Chinese lexicon & normalizers (0 VRAM).",
+            ModelKind::tts_model,
+            "vits-piper-zh_CN-xiao_ya-medium.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-xiao_ya-medium.tar.bz2",
             {}, {},
-            7300794112ULL,
+            60462944ULL,
+            true, true, true,
+            "zh",
+        },
+        {
+            "tts-piper-zh-chaowen",
+            "Piper Chaowen Male Chinese (FP32 Fast)",
+            "FAST MALE ZH (~58 MB)",
+            "Ultra-fast (~300 ms, 0.07x RTF) clean FP32 Mandarin male voice (zero INT8 hiss) with built-in Chinese lexicon & normalizers (0 VRAM).",
+            ModelKind::tts_model,
+            "vits-piper-zh_CN-chaowen-medium.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-chaowen-medium.tar.bz2",
+            {}, {},
+            60443846ULL,
             false, false, false,
+            "zh",
+        },
+        {
+            "tts-mms-th",
+            "Meta MMS Thai TTS (VITS)",
+            "THAI LOCAL (~103 MB)",
+            "Native offline Thai neural TTS (character-level VITS, zero external phonemizer, 0 VRAM); fills Thai coverage alongside Supertonic 3.",
+            ModelKind::tts_model,
+            "vits-mms-tha.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-mms-tha.tar.bz2",
+            {}, {},
+            107763751ULL,
+            false, false, false,
+            "th",
+        },
+        {
+            "tts-kokoro-v1_1-zh-en",
+            "Kokoro v1.1 Chinese + English (103 Voices FP32)",
+            "103 VOICES ZH+EN (~348 MB)",
+            "Studio-quality 103-voice FP32 Mandarin + English TTS with built-in lexicons & streaming chunks (~1.0 s TTFA at 4 threads; 3.3x faster than Kokoro INT8 on x86, 0 VRAM).",
+            ModelKind::tts_model,
+            "kokoro-multi-lang-v1_1.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2",
+            {}, {},
+            364855331ULL,
+            false, false, false,
+            "zh,en",
+        },
+        {
+            "tts-vits-zh-bronya",
+            "VITS Bronya Anime Chinese",
+            "ANIME ZH (~115 MB)",
+            "Expressive character-style Mandarin Chinese voice with built-in lexicon & text normalization.",
+            ModelKind::tts_model,
+            "vits-zh-hf-bronya.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-zh-hf-bronya.tar.bz2",
+            {}, {},
+            120595102ULL,
+            false, false, false,
+            "zh",
         },
     };
     refresh_install_cache();
@@ -859,7 +791,7 @@ std::string ModelManager::path_for(const ModelCatalogEntry& e) const
     if (e.kind == ModelKind::sherpa_runtime) {
         return sherpa_dll_path();
     }
-    if (e.kind == ModelKind::whisper_asr && is_archive_file(e.filename)) {
+    if ((e.kind == ModelKind::whisper_asr || e.kind == ModelKind::tts_model) && is_archive_file(e.filename)) {
         return paths::join(paths::models_dir(), e.id);
     }
     return paths::join(paths::models_dir(), e.filename);
@@ -899,6 +831,36 @@ std::string ModelManager::sherpa_dll_path() const
     return {};
 }
 
+bool ModelManager::is_tts_enabled_sherpa_path(std::string_view dll_path) noexcept
+{
+    if (dll_path.empty()) { return false; }
+    // Legacy `-no-tts-lib` archives extract under a `-no-tts-lib` directory and disable OfflineTts.
+    const std::string lo = text::to_lower_ascii(dll_path);
+    return lo.find("-no-tts") == std::string::npos;
+}
+
+bool ModelManager::sherpa_runtime_has_tts() const
+{
+    const std::string dll = sherpa_dll_path();
+    if (dll.empty()) { return false; }
+    if (!is_tts_enabled_sherpa_path(dll)) { return false; }
+
+    std::error_code ec;
+    const auto      vf = std::filesystem::path{text::widen(paths::join(paths::sherpa_runtime_dir(), "variant.txt"))};
+    if (std::filesystem::is_regular_file(vf, ec)) {
+        FILE* f = nullptr;
+        _wfopen_s(&f, vf.c_str(), L"rb");
+        if (f != nullptr) {
+            char              buf[64]{};
+            const std::size_t nr = std::fread(buf, 1, sizeof(buf) - 1, f);
+            std::fclose(f);
+            const std::string_view tag = text::trim(std::string_view{buf, nr});
+            return tag == "full-tts";
+        }
+    }
+    return true;
+}
+
 ModelManager::CachedInstallInfo ModelManager::probe_install_uncached(const ModelCatalogEntry& e) const
 {
     CachedInstallInfo info{};
@@ -913,7 +875,7 @@ ModelManager::CachedInstallInfo ModelManager::probe_install_uncached(const Model
         }
         return info;
     }
-    if (e.kind == ModelKind::whisper_asr && is_archive_file(e.filename)) {
+    if ((e.kind == ModelKind::whisper_asr || e.kind == ModelKind::tts_model) && is_archive_file(e.filename)) {
         const auto dir = std::filesystem::path{text::widen(path_for(e))};
         if (!std::filesystem::is_directory(dir, ec)) { return info; }
         bool has_model = false;
@@ -1003,6 +965,70 @@ bool ModelManager::is_asr_runnable(std::string_view id) const
         return is_installed("sherpa-runtime");
     }
     return true;
+}
+
+bool ModelManager::is_tts_runnable(std::string_view id) const
+{
+    const auto* e = find(id);
+    if (e == nullptr || e->kind != ModelKind::tts_model) { return false; }
+    return is_installed(id) && sherpa_runtime_has_tts();
+}
+
+std::string resolve_tts_model_for_language(
+    const std::vector<ModelCatalogEntry>&           catalog,
+    std::string_view                                lang_code,
+    std::string_view                                preferred_id,
+    const std::function<bool(std::string_view id)>& is_runnable)
+{
+    const std::string_view eff_lang = (lang_code == "zh-tw") ? std::string_view{"zh"} : lang_code;
+    const auto             find_entry = [&](std::string_view id) -> const ModelCatalogEntry* {
+        if (id.empty()) { return nullptr; }
+        for (const auto& e : catalog) {
+            if (e.id == id && e.kind == ModelKind::tts_model) { return &e; }
+        }
+        return nullptr;
+    };
+    const auto supports = [&](const ModelCatalogEntry& e) -> bool {
+        return e.supports_language(lang_code) || (!eff_lang.empty() && e.supports_language(eff_lang));
+    };
+
+    if (const auto* pref = find_entry(preferred_id);
+        pref != nullptr && supports(*pref) && is_runnable(pref->id)) {
+        return pref->id;
+    }
+
+    const ModelCatalogEntry* best_runnable = nullptr;
+    int                      best_score    = -1;
+    for (std::size_t i = 0; i < catalog.size(); ++i) {
+        const auto& e = catalog[i];
+        if (e.kind != ModelKind::tts_model || !supports(e) || !is_runnable(e.id)) { continue; }
+        int score = 1000 - static_cast<int>(i);
+        if (e.recommended_balanced || e.recommended_high) { score += 500; }
+        if (score > best_score) {
+            best_score    = score;
+            best_runnable = &e;
+        }
+    }
+    if (best_runnable != nullptr) { return best_runnable->id; }
+
+    if (const auto* pref = find_entry(preferred_id); pref != nullptr && supports(*pref)) {
+        return pref->id;
+    }
+    for (const auto& e : catalog) {
+        if (e.kind == ModelKind::tts_model && supports(e) && (e.recommended_balanced || e.recommended_high)) {
+            return e.id;
+        }
+    }
+    for (const auto& e : catalog) {
+        if (e.kind == ModelKind::tts_model && supports(e)) { return e.id; }
+    }
+    return {};
+}
+
+std::string ModelManager::resolve_tts_model(std::string_view lang_code, std::string_view preferred_id) const
+{
+    return resolve_tts_model_for_language(catalog_, lang_code, preferred_id,
+                                          [this](std::string_view id) { return is_tts_runnable(id); });
 }
 
 std::string resolve_asr_model_for_language(
@@ -1148,7 +1174,8 @@ bool ModelManager::start_download(std::string_view id,
 
         const bool is_archive_model = (copy.kind == ModelKind::llama_runtime ||
                                        copy.kind == ModelKind::sherpa_runtime ||
-                                       (copy.kind == ModelKind::whisper_asr && is_archive_file(copy.filename)));
+                                       ((copy.kind == ModelKind::whisper_asr || copy.kind == ModelKind::tts_model) &&
+                                        is_archive_file(copy.filename)));
         const std::string dest_path = is_archive_model
             ? paths::join(paths::models_dir(), copy.filename)
             : path_for(copy);
@@ -1238,11 +1265,17 @@ bool ModelManager::start_download(std::string_view id,
             std::filesystem::remove(text::widen(dest_path), ec);
             if (!extra_dest.empty()) { std::filesystem::remove(text::widen(extra_dest), ec); }
 
-            if (extracted && copy.kind == ModelKind::llama_runtime) {
+            if (extracted && (copy.kind == ModelKind::llama_runtime || copy.kind == ModelKind::sherpa_runtime)) {
+                const std::string      vdir = (copy.kind == ModelKind::llama_runtime)
+                    ? paths::llama_runtime_dir()
+                    : paths::sherpa_runtime_dir();
+                const std::string_view vtag = (copy.kind == ModelKind::llama_runtime)
+                    ? std::string_view{copy.id}
+                    : std::string_view{"full-tts"};
                 FILE* vf = nullptr;
-                _wfopen_s(&vf, text::widen(paths::join(paths::llama_runtime_dir(), "variant.txt")).c_str(), L"wb");
+                _wfopen_s(&vf, text::widen(paths::join(vdir, "variant.txt")).c_str(), L"wb");
                 if (vf != nullptr) {
-                    std::fwrite(copy.id.data(), 1, copy.id.size(), vf);
+                    std::fwrite(vtag.data(), 1, vtag.size(), vf);
                     std::fclose(vf);
                 }
             }
@@ -1340,7 +1373,7 @@ bool ModelManager::delete_installed(std::string_view id, std::string* err_out)
         std::filesystem::remove_all(text::widen(paths::llama_runtime_dir()), ec);
     } else if (e->kind == ModelKind::sherpa_runtime) {
         std::filesystem::remove_all(text::widen(paths::sherpa_runtime_dir()), ec);
-    } else if (e->kind == ModelKind::whisper_asr && is_archive_file(e->filename)) {
+    } else if ((e->kind == ModelKind::whisper_asr || e->kind == ModelKind::tts_model) && is_archive_file(e->filename)) {
         std::filesystem::remove_all(text::widen(path_for(*e)), ec);
         std::filesystem::remove(text::widen(paths::join(paths::models_dir(), e->filename + ".tmp")), ec);
     } else {

@@ -60,9 +60,14 @@ private:
     struct FinishedDownload {
         std::string     id;
         core::ModelKind kind{core::ModelKind::whisper_asr};
+        bool            ok{true};
     };
 
     void drain_finished_downloads();
+    void queue_model_download(const core::ModelCatalogEntry& entry);
+    void start_auto_tts_setup();
+    void auto_sync_tts_cable_for_direction();
+    void sync_tts_voice_idx();
     void draw_rail(Painter& p, const strata::rect& area);
     void draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, const strata::rect& area);
     void draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& snap);
@@ -105,11 +110,13 @@ private:
     int    models_s2t_tab_{0};    // 0 = My Mic S2T, 1 = VRChat Target S2T
     int    models_s2t_filter_{0}; // 0 = Compatible, 1 = All, 2 = Installed
     int    models_llm_filter_{0}; // 0 = All, 1 = Dedicated MT, 2 = Chat LLM, 3 = Installed
+    int    models_tts_filter_{0}; // 0 = All, 1 = Compatible, 2 = Installed
     int    scale_req_{0};
 
     // Models search buffers
     std::string models_s2t_search_;
     std::string models_llm_search_;
+    std::string models_tts_search_;
 
     // Language popover search state
     std::string lang_search_;
@@ -164,6 +171,9 @@ private:
     std::vector<std::string>         tts_outputs_;
     int                              tts_voice_idx_{0};
     int                              tts_out_idx_{0};
+    int                              tts_sherpa_spk_idx_{0};
+    bool                             pending_auto_tts_activate_{false};
+    std::string                      pending_auto_tts_model_id_;
 };
 
 } // namespace vrctt::ui

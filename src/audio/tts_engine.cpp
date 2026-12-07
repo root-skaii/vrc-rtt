@@ -2,7 +2,9 @@
 
 #include "core/http_client.hpp"
 #include "core/json.hpp"
+#include "core/languages.hpp"
 #include "core/log.hpp"
+#include "core/sysinfo.hpp"
 #include "core/text.hpp"
 #include "translate/google_translator.hpp"
 
@@ -43,19 +45,60 @@ std::uint32_t rd_u32_le(std::span<const std::uint8_t> b, std::size_t off) noexce
            (static_cast<std::uint32_t>(b[off + 3]) << 24);
 }
 
-std::string_view lang_to_lcid_hex(std::string_view lang) noexcept
+std::uint32_t parse_hex_u32(std::string_view sv) noexcept
 {
-    if (lang == "en") { return "409"; }
-    if (lang == "ja") { return "411"; }
-    if (lang == "ru") { return "419"; }
-    if (lang == "ko") { return "412"; }
-    if (lang == "zh") { return "804"; }
-    if (lang == "de") { return "407"; }
-    if (lang == "fr") { return "40C"; }
-    if (lang == "es") { return "C0A"; }
-    if (lang == "uk") { return "422"; }
-    if (lang == "pl") { return "415"; }
-    return "";
+    std::string_view s = core::text::trim(sv);
+    if (s.empty()) { return 0; }
+    std::uint32_t v = 0;
+    for (char c : s) {
+        std::uint32_t d = 0;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<std::uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = static_cast<std::uint32_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = static_cast<std::uint32_t>(c - 'A' + 10);
+        } else {
+            return 0;
+        }
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+std::uint32_t lang_to_lcid(std::string_view lang) noexcept
+{
+    if (lang == "ru")    { return 0x0419u; }
+    if (lang == "ja")    { return 0x0411u; }
+    if (lang == "en")    { return 0x0409u; }
+    if (lang == "ko")    { return 0x0412u; }
+    if (lang == "zh")    { return 0x0804u; }
+    if (lang == "zh-tw") { return 0x0404u; }
+    if (lang == "de")    { return 0x0407u; }
+    if (lang == "fr")    { return 0x040Cu; }
+    if (lang == "es")    { return 0x0C0Au; }
+    if (lang == "pt")    { return 0x0416u; }
+    if (lang == "it")    { return 0x0410u; }
+    if (lang == "pl")    { return 0x0415u; }
+    if (lang == "uk")    { return 0x0422u; }
+    if (lang == "tr")    { return 0x041Fu; }
+    if (lang == "vi")    { return 0x042Au; }
+    if (lang == "th")    { return 0x041Eu; }
+    if (lang == "id")    { return 0x0421u; }
+    if (lang == "tl")    { return 0x0464u; }
+    if (lang == "nl")    { return 0x0413u; }
+    if (lang == "sv")    { return 0x041Du; }
+    if (lang == "fi")    { return 0x040Bu; }
+    if (lang == "no")    { return 0x0414u; }
+    if (lang == "da")    { return 0x0406u; }
+    if (lang == "cs")    { return 0x0405u; }
+    if (lang == "hu")    { return 0x040Eu; }
+    if (lang == "ro")    { return 0x0418u; }
+    if (lang == "el")    { return 0x0408u; }
+    if (lang == "ar")    { return 0x0401u; }
+    if (lang == "hi")    { return 0x0439u; }
+    if (lang == "he")    { return 0x040Du; }
+    return 0;
 }
 
 bool iequals_ascii(std::string_view a, std::string_view b) noexcept
@@ -71,20 +114,19 @@ bool iequals_ascii(std::string_view a, std::string_view b) noexcept
     return true;
 }
 
-bool lcid_matches(std::string_view voice_langs, std::string_view want_hex) noexcept
+bool lcid_matches(std::string_view voice_langs, std::uint32_t want_lcid, bool primary_fallback) noexcept
 {
-    if (want_hex.empty() || voice_langs.empty()) { return false; }
-    std::size_t i = 0;
+    if (want_lcid == 0 || voice_langs.empty()) { return false; }
+    const std::uint32_t want_primary = want_lcid & 0x3FFu;
+    std::size_t         i            = 0;
     while (i < voice_langs.size()) {
         std::size_t sep = voice_langs.find(';', i);
         if (sep == std::string_view::npos) { sep = voice_langs.size(); }
-        std::string_view tok = core::text::trim(voice_langs.substr(i, sep - i));
-        while (tok.size() > 1 && tok.front() == '0') { tok.remove_prefix(1); }
-        if (iequals_ascii(tok, want_hex)) { return true; }
-        // Accept any Spanish (40A / C0A) or English (409 / 809) or Chinese (804 / 404) sub-locale
-        if (want_hex == "C0A" && iequals_ascii(tok, "40A")) { return true; }
-        if (want_hex == "409" && iequals_ascii(tok, "809")) { return true; }
-        if (want_hex == "804" && iequals_ascii(tok, "404")) { return true; }
+        const std::uint32_t tok_lcid = parse_hex_u32(voice_langs.substr(i, sep - i));
+        if (tok_lcid != 0) {
+            if (tok_lcid == want_lcid) { return true; }
+            if (primary_fallback && (tok_lcid & 0x3FFu) == want_primary) { return true; }
+        }
         i = sep + 1;
     }
     return false;
@@ -293,6 +335,38 @@ std::vector<TtsVoiceInfo> enumerate_windows_tts_voices()
     return out;
 }
 
+std::string select_windows_tts_voice(std::span<const TtsVoiceInfo> voices,
+                                     std::string_view              preferred_voice,
+                                     std::string_view              lang_code)
+{
+    const std::string_view pref = core::text::trim(preferred_voice);
+    if (!pref.empty() && !iequals_ascii(pref, "auto")) {
+        for (const auto& v : voices) {
+            if (v.id == pref || v.name == pref || v.name.find(pref) != std::string::npos) {
+                return v.id;
+            }
+        }
+    }
+
+    const std::uint32_t want_lcid = lang_to_lcid(core::text::trim(lang_code));
+    if (want_lcid == 0) { return {}; }
+
+    // Prefer exact regional LCID match first (e.g. zh -> 804, zh-tw -> 404), then primary language fallback.
+    for (const bool allow_primary : {false, true}) {
+        for (const auto& v : voices) {
+            if (lcid_matches(v.lang_hex, want_lcid, allow_primary)) {
+                return v.id;
+            }
+        }
+    }
+    return {};
+}
+
+bool windows_tts_has_language(std::span<const TtsVoiceInfo> voices, std::string_view lang_code)
+{
+    return !select_windows_tts_voice(voices, "", lang_code).empty();
+}
+
 std::vector<std::string> enumerate_tts_output_devices()
 {
     std::vector<std::string> out;
@@ -308,9 +382,65 @@ std::vector<std::string> enumerate_tts_output_devices()
     return out;
 }
 
+std::string detect_virtual_audio_cable(std::span<const std::string> output_devices)
+{
+    auto score_dev = [](std::string_view dev) -> int {
+        const std::string lo = core::text::to_lower_ascii(dev);
+        if (lo.find("cable input") != std::string::npos)         { return 100; }
+        if (lo.find("virtual audio cable") != std::string::npos) {
+            return (lo.find("line 2") != std::string::npos) ? 95 : 90;
+        }
+        if (lo.find("vb-audio") != std::string::npos)            { return 85; }
+        if (lo.find("voicemeeter") != std::string::npos &&
+            lo.find("input") != std::string::npos)               { return 80; }
+        return 0;
+    };
+
+    std::string best;
+    int         best_score = 0;
+    for (const auto& d : output_devices) {
+        const int s = score_dev(d);
+        if (s > best_score) {
+            best_score = s;
+            best       = d;
+        }
+    }
+    return best;
+}
+
+int parse_speaker_id_or_default(std::string_view voice_str, int default_sid) noexcept
+{
+    const std::string_view tr = core::text::trim(voice_str);
+    if (tr.empty() || iequals_ascii(tr, "auto")) { return default_sid; }
+    int  val     = 0;
+    bool any_dig = false;
+    for (char c : tr) {
+        if (c >= '0' && c <= '9') {
+            val     = val * 10 + (c - '0');
+            any_dig = true;
+            if (val > 10000) { break; }
+        } else {
+            break;
+        }
+    }
+    return any_dig ? val : default_sid;
+}
+
 TtsEngine::~TtsEngine()
 {
     stop();
+}
+
+void TtsEngine::set_on_update(std::function<void()> cb)
+{
+    const std::lock_guard lock{mu_};
+    on_update_ = std::move(cb);
+}
+
+void TtsEngine::set_peer_busy_callback(std::function<bool()> cb)
+{
+    const std::lock_guard lock{mu_};
+    is_peer_busy_ = std::move(cb);
 }
 
 void TtsEngine::start()
@@ -318,7 +448,13 @@ void TtsEngine::start()
     if (thread_.joinable()) { return; }
     stop_req_.store(false, std::memory_order_release);
     cancel_cur_.store(false, std::memory_order_release);
-    thread_ = std::jthread{[this] { worker_loop(); }};
+    if (play_wake_event_ == nullptr) {
+        play_wake_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ::ResetEvent(static_cast<HANDLE>(play_wake_event_));
+    }
+    play_thread_ = std::jthread{[this] { playback_loop(); }};
+    thread_      = std::jthread{[this] { worker_loop(); }};
 }
 
 void TtsEngine::stop()
@@ -329,18 +465,48 @@ void TtsEngine::stop()
         const std::lock_guard lock{mu_};
         queue_.clear();
     }
+    {
+        const std::lock_guard plock{play_mu_};
+        play_queue_.clear();
+    }
+    if (play_wake_event_ != nullptr) {
+        ::SetEvent(static_cast<HANDLE>(play_wake_event_));
+    }
     cv_.notify_all();
+    play_cv_.notify_all();
     if (thread_.joinable()) { thread_.join(); }
+    if (play_thread_.joinable()) { play_thread_.join(); }
+    if (play_wake_event_ != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(play_wake_event_));
+        play_wake_event_ = nullptr;
+    }
     speaking_.store(false, std::memory_order_release);
+    unload_local_model();
+    sidecar_mgr_.stop();
 }
 
 void TtsEngine::configure(TtsConfig cfg)
 {
-    const std::lock_guard lock{mu_};
-    cfg_ = std::move(cfg);
+    bool wake_preload = false;
+    {
+        const std::lock_guard lock{mu_};
+        cfg_ = std::move(cfg);
+        if (cfg_.provider == TtsProvider::sherpa_local &&
+            !cfg_.sherpa_dll_path.empty() &&
+            !cfg_.sherpa_model_dir.empty() &&
+            !cfg_.sherpa_model_id.empty()) {
+            preload_req_ = true;
+            wake_preload = true;
+        } else {
+            preload_req_ = false;
+        }
+    }
+    if (wake_preload && thread_.joinable()) {
+        cv_.notify_one();
+    }
 }
 
-void TtsEngine::speak(std::string text, std::string lang_code)
+void TtsEngine::speak(std::string text, std::string lang_code, bool is_outgoing)
 {
     const std::string_view tr = core::text::trim(text);
     if (tr.empty()) { return; }
@@ -349,7 +515,7 @@ void TtsEngine::speak(std::string text, std::string lang_code)
         if (cfg_.provider == TtsProvider::off) { return; }
         // Keep queue fresh (at most 3 queued utterances so readback never lags far behind live conversation)
         while (queue_.size() >= 3) { queue_.pop_front(); }
-        queue_.push_back({std::string{tr}, std::move(lang_code)});
+        queue_.push_back({std::string{tr}, std::move(lang_code), is_outgoing});
     }
     if (!thread_.joinable()) { start(); }
     cv_.notify_one();
@@ -362,7 +528,32 @@ void TtsEngine::cancel_all()
         const std::lock_guard lock{mu_};
         queue_.clear();
     }
+    {
+        const std::lock_guard plock{play_mu_};
+        play_queue_.clear();
+    }
+    if (play_wake_event_ != nullptr) {
+        ::SetEvent(static_cast<HANDLE>(play_wake_event_));
+    }
     cv_.notify_all();
+    play_cv_.notify_all();
+}
+
+void TtsEngine::unload_local_model()
+{
+    cancel_all();
+    const std::lock_guard lock{local_mu_};
+    sherpa_tts_.unload_model();
+}
+
+void TtsEngine::stop_sidecar()
+{
+    sidecar_mgr_.stop();
+}
+
+bool TtsEngine::unload_sidecar_if_idle(int idle_minutes)
+{
+    return sidecar_mgr_.unload_if_idle(idle_minutes);
 }
 
 std::string TtsEngine::last_error() const
@@ -375,21 +566,100 @@ void TtsEngine::worker_loop()
 {
     const HRESULT hr        = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool    co_uninit = SUCCEEDED(hr);
+    bool          applied_low_prio = false;
+    bool          applied_affinity = false;
+
+    auto sync_thread_tuning = [&](bool want_low, bool want_aff) {
+        if (want_low != applied_low_prio) {
+            ::SetThreadPriority(::GetCurrentThread(), want_low ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+            applied_low_prio = want_low;
+        }
+        if (want_aff != applied_affinity) {
+            const unsigned      cpus = std::max(1u, std::thread::hardware_concurrency());
+            const std::uint64_t full = (cpus >= 64u) ? ~std::uint64_t{0} : ((std::uint64_t{1} << cpus) - 1u);
+            const std::uint64_t mask = want_aff ? core::compute_vrc_safe_affinity_mask(cpus) : full;
+            if (mask != 0) {
+                (void)::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(mask));
+            }
+            applied_affinity = want_aff;
+        }
+    };
 
     while (!stop_req_.load(std::memory_order_acquire)) {
-        Job       job;
-        TtsConfig cfg;
+        Job                   job;
+        TtsConfig             cfg;
+        std::function<bool()> peer_busy_cb;
+        bool                  do_preload = false;
         {
             std::unique_lock lock{mu_};
-            cv_.wait(lock, [&] { return stop_req_.load(std::memory_order_acquire) || !queue_.empty(); });
+            cv_.wait(lock, [&] {
+                return stop_req_.load(std::memory_order_acquire) || preload_req_ || !queue_.empty();
+            });
             if (stop_req_.load(std::memory_order_acquire)) { break; }
-            job = std::move(queue_.front());
-            queue_.pop_front();
-            cfg = cfg_;
+            if (queue_.empty() && preload_req_) {
+                preload_req_ = false;
+                do_preload   = true;
+                cfg          = cfg_;
+            } else {
+                preload_req_ = false;
+                job          = std::move(queue_.front());
+                queue_.pop_front();
+                cfg          = cfg_;
+                peer_busy_cb = is_peer_busy_;
+            }
+        }
+
+        sync_thread_tuning(cfg.low_priority, cfg.reserve_vrchat_cores);
+
+        if (do_preload) {
+            if (cfg.provider == TtsProvider::sherpa_local &&
+                !cfg.sherpa_dll_path.empty() &&
+                !cfg.sherpa_model_dir.empty() &&
+                !cfg.sherpa_model_id.empty()) {
+                std::string perr;
+                bool        pok = false;
+                {
+                    const std::lock_guard llock{local_mu_};
+                    pok = sherpa_tts_.load_model(cfg.sherpa_dll_path, cfg.sherpa_model_dir, cfg.sherpa_model_id,
+                                                 cfg.sherpa_threads, cfg.sherpa_silence_scale, &perr);
+                }
+                std::function<void()> notify_cb;
+                {
+                    const std::lock_guard lock{mu_};
+                    last_error_ = pok ? std::string{} : perr;
+                    notify_cb   = on_update_;
+                }
+                if (notify_cb) { notify_cb(); }
+            }
+            continue;
         }
 
         if (cfg.provider == TtsProvider::off) { continue; }
         cancel_cur_.store(false, std::memory_order_release);
+        if (play_wake_event_ != nullptr) {
+            ::ResetEvent(static_cast<HANDLE>(play_wake_event_));
+        }
+
+        // Turn-taking: when speaking outgoing audio, wait briefly while peers are actively talking
+        // so TTS doesn't overlap them (bounded at 3.5 s so chat never stalls).
+        if (job.is_outgoing && cfg.wait_for_peer_silence && peer_busy_cb) {
+            const std::int64_t wait_until = steady_ms_now() + 3500;
+            while (!stop_req_.load(std::memory_order_acquire) &&
+                   !cancel_cur_.load(std::memory_order_acquire) &&
+                   steady_ms_now() < wait_until &&
+                   peer_busy_cb()) {
+                bool backlog = false;
+                {
+                    const std::lock_guard lock{mu_};
+                    backlog = !queue_.empty();
+                }
+                if (backlog) { break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
+            if (stop_req_.load(std::memory_order_acquire) || cancel_cur_.load(std::memory_order_acquire)) {
+                continue;
+            }
+        }
 
         std::string err;
         bool        ok = false;
@@ -403,19 +673,25 @@ void TtsEngine::worker_loop()
         case TtsProvider::openai_compat:
             ok = speak_openai_compat(cfg, job, err);
             break;
+        case TtsProvider::sherpa_local:
+            ok = speak_sherpa_local(cfg, job, err);
+            break;
         case TtsProvider::off:
         default:
             ok = true;
             break;
         }
 
+        std::function<void()> notify_cb;
         {
             const std::lock_guard lock{mu_};
             last_error_ = ok ? std::string{} : err;
+            notify_cb   = on_update_;
         }
         if (!ok && !err.empty()) {
             core::log::warn("TTS", "Speech failed: {}", err);
         }
+        if (notify_cb) { notify_cb(); }
     }
 
     if (co_uninit) { ::CoUninitialize(); }
@@ -423,6 +699,20 @@ void TtsEngine::worker_loop()
 
 bool TtsEngine::speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::string& err_out)
 {
+    // Select matching OneCore/SAPI voice token before spawning COM voice; never silently fall back
+    // to an unrelated system voice (e.g. Russian Irina produces 0 bytes of silence for Chinese text).
+    const auto        voices          = enumerate_windows_tts_voices();
+    const std::string chosen_token_id = select_windows_tts_voice(voices, cfg.voice, job.lang_code);
+    if (chosen_token_id.empty()) {
+        const auto& lspec = core::find_language(job.lang_code);
+        const std::string_view label = (lspec.code == job.lang_code) ? lspec.name : std::string_view{job.lang_code};
+        err_out = std::format(
+            "No Windows TTS voice installed for {}. Install its Speech pack in Windows Settings "
+            "(Time & language -> Language), or switch to a local TTS server.",
+            label);
+        return false;
+    }
+
     ISpVoice* voice = nullptr;
     if (FAILED(::CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice,
                                   reinterpret_cast<void**>(&voice))) || !voice) {
@@ -430,44 +720,28 @@ bool TtsEngine::speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::st
         return false;
     }
 
-    // Select matching OneCore/SAPI voice token (explicit name/id or automatic language match)
-    const auto voices    = enumerate_windows_tts_voices();
-    const auto want_lcid = lang_to_lcid_hex(job.lang_code);
-    std::string chosen_token_id;
-    const std::string_view pref = core::text::trim(cfg.voice);
-
-    if (!pref.empty() && !iequals_ascii(pref, "auto")) {
-        for (const auto& v : voices) {
-            if (v.id == pref || v.name == pref || v.name.find(pref) != std::string::npos) {
-                chosen_token_id = v.id;
-                break;
-            }
-        }
-    }
-    if (chosen_token_id.empty() && !want_lcid.empty()) {
-        for (const auto& v : voices) {
-            if (lcid_matches(v.lang_hex, want_lcid)) {
-                chosen_token_id = v.id;
-                break;
-            }
-        }
-    }
-
-    if (!chosen_token_id.empty()) {
+    bool voice_bound = false;
+    {
         ISpObjectToken* tok = nullptr;
         if (SUCCEEDED(::CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_ALL, IID_ISpObjectToken,
                                          reinterpret_cast<void**>(&tok))) && tok) {
             const std::wstring wid = core::text::widen(chosen_token_id);
-            if (SUCCEEDED(tok->SetId(nullptr, wid.c_str(), FALSE))) {
-                (void)voice->SetVoice(tok);
+            if (SUCCEEDED(tok->SetId(nullptr, wid.c_str(), FALSE)) && SUCCEEDED(voice->SetVoice(tok))) {
+                voice_bound = true;
             }
             tok->Release();
         }
     }
+    if (!voice_bound) {
+        voice->Release();
+        err_out = "Could not activate the selected Windows TTS voice";
+        return false;
+    }
 
     // Optional output audio device routing (e.g. headphones or VB-CABLE)
     if (!cfg.output_device_name.empty() && cfg.output_device_name != "System Default Audio Output") {
-        ISpObjectTokenCategory* acat = nullptr;
+        bool                    matched_output = false;
+        ISpObjectTokenCategory* acat           = nullptr;
         if (SUCCEEDED(::CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL,
                                          IID_ISpObjectTokenCategory, reinterpret_cast<void**>(&acat))) && acat) {
             if (SUCCEEDED(acat->SetId(SPCAT_AUDIOOUT, FALSE))) {
@@ -488,7 +762,7 @@ bool TtsEngine::speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::st
                             ::CoTaskMemFree(aname);
                         }
                         if (match) {
-                            (void)voice->SetOutput(atok, TRUE);
+                            matched_output = SUCCEEDED(voice->SetOutput(atok, TRUE));
                             atok->Release();
                             break;
                         }
@@ -498,6 +772,11 @@ bool TtsEngine::speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::st
                 }
             }
             acat->Release();
+        }
+        if (!matched_output) {
+            voice->Release();
+            err_out = std::format("Audio output device '{}' not available for Windows TTS", cfg.output_device_name);
+            return false;
         }
     }
 
@@ -531,6 +810,14 @@ bool TtsEngine::speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::st
 
 bool TtsEngine::speak_voicevox(const TtsConfig& cfg, const Job& job, std::string& err_out)
 {
+    if (cfg.sidecar_enabled) {
+        TtsServerLaunchOptions opts = cfg.sidecar_opts;
+        if (opts.health_url.empty()) { opts.health_url = build_tts_health_url(cfg.voicevox_url, 2); }
+        if (!sidecar_mgr_.ensure_running(opts, &err_out)) {
+            return false;
+        }
+    }
+
     const std::string spk = (cfg.voice.empty() || iequals_ascii(cfg.voice, "auto")) ? "3" : cfg.voice;
     const std::string qurl = build_voicevox_query_url(cfg.voicevox_url, job.text, spk);
     const auto qresp = core::http_post_json(qurl, "", {}, 6000);
@@ -558,6 +845,7 @@ bool TtsEngine::speak_voicevox(const TtsConfig& cfg, const Job& job, std::string
             : sresp.error;
         return false;
     }
+    if (cfg.sidecar_enabled) { sidecar_mgr_.touch_activity(); }
 
     const std::span<const std::uint8_t> bytes{
         reinterpret_cast<const std::uint8_t*>(sresp.body.data()), sresp.body.size()};
@@ -566,6 +854,14 @@ bool TtsEngine::speak_voicevox(const TtsConfig& cfg, const Job& job, std::string
 
 bool TtsEngine::speak_openai_compat(const TtsConfig& cfg, const Job& job, std::string& err_out)
 {
+    if (cfg.sidecar_enabled) {
+        TtsServerLaunchOptions opts = cfg.sidecar_opts;
+        if (opts.health_url.empty()) { opts.health_url = build_tts_health_url(cfg.base_url, 3); }
+        if (!sidecar_mgr_.ensure_running(opts, &err_out)) {
+            return false;
+        }
+    }
+
     std::string base = strip_trailing_slash(cfg.base_url.empty() ? "http://127.0.0.1:8880/v1" : cfg.base_url);
     if (!base.ends_with("/audio/speech")) { base += "/audio/speech"; }
 
@@ -584,10 +880,231 @@ bool TtsEngine::speak_openai_compat(const TtsConfig& cfg, const Job& job, std::s
             : std::format("TTS endpoint error: {}", resp.error);
         return false;
     }
+    if (cfg.sidecar_enabled) { sidecar_mgr_.touch_activity(); }
 
     const std::span<const std::uint8_t> bytes{
         reinterpret_cast<const std::uint8_t*>(resp.body.data()), resp.body.size()};
     return play_wav_bytes(bytes, cfg.volume, cfg.output_device_name, err_out);
+}
+
+void TtsEngine::enqueue_playback_chunk(PlayChunk chunk)
+{
+    if (chunk.samples.empty() || chunk.channels == 0 || chunk.sample_rate < 8000) { return; }
+    {
+        const std::lock_guard plock{play_mu_};
+        // Bound playback queue to 12 chunks (~3-4 multi-sentence utterances) so live chat never lags behind.
+        while (play_queue_.size() >= 12) {
+            play_queue_.pop_front();
+        }
+        play_queue_.push_back(std::move(chunk));
+    }
+    play_cv_.notify_one();
+}
+
+void TtsEngine::playback_loop()
+{
+    HANDLE done_ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HWAVEOUT      hwo          = nullptr;
+    UINT          open_dev_id  = WAVE_MAPPER;
+    std::uint16_t open_ch      = 0;
+    std::uint32_t open_sr      = 0;
+
+    auto close_wave = [&] {
+        if (hwo != nullptr) {
+            (void)::waveOutReset(hwo);
+            (void)::waveOutClose(hwo);
+            hwo         = nullptr;
+            open_dev_id = WAVE_MAPPER;
+            open_ch     = 0;
+            open_sr     = 0;
+        }
+    };
+
+    while (!stop_req_.load(std::memory_order_acquire)) {
+        PlayChunk chunk;
+        {
+            std::unique_lock plock{play_mu_};
+            if (play_queue_.empty()) {
+                // Keep HWAVEOUT warm for 1.5s across back-to-back sentences/utterances, then close cleanly.
+                if (hwo != nullptr) {
+                    (void)play_cv_.wait_for(plock, std::chrono::milliseconds(1500), [&] {
+                        return stop_req_.load(std::memory_order_acquire) || !play_queue_.empty();
+                    });
+                    if (play_queue_.empty()) {
+                        plock.unlock();
+                        close_wave();
+                        continue;
+                    }
+                } else {
+                    play_cv_.wait(plock, [&] {
+                        return stop_req_.load(std::memory_order_acquire) || !play_queue_.empty();
+                    });
+                }
+            }
+            if (stop_req_.load(std::memory_order_acquire)) { break; }
+            if (play_queue_.empty()) { continue; }
+            chunk = std::move(play_queue_.front());
+            play_queue_.pop_front();
+        }
+
+        if (cancel_cur_.load(std::memory_order_acquire)) {
+            close_wave();
+            continue;
+        }
+
+        const float gain = std::clamp(chunk.volume, 0.0f, 1.0f);
+        if (gain < 0.995f) {
+            for (std::int16_t& s : chunk.samples) {
+                s = static_cast<std::int16_t>(std::lround(static_cast<float>(s) * gain));
+            }
+        }
+
+        const bool want_specific = !chunk.output_device_name.empty() &&
+                                   chunk.output_device_name != "System Default Audio Output";
+        const UINT dev_id        = want_specific ? resolve_waveout_device_id(chunk.output_device_name) : WAVE_MAPPER;
+        if (want_specific && dev_id == WAVE_MAPPER) {
+            close_wave();
+            const std::string err = std::format("Audio output device '{}' not available for TTS", chunk.output_device_name);
+            core::log::warn("TTS", "{}", err);
+            std::function<void()> notify_cb;
+            {
+                const std::lock_guard lock{mu_};
+                last_error_ = err;
+                notify_cb   = on_update_;
+            }
+            if (notify_cb) { notify_cb(); }
+            continue;
+        }
+
+        if (hwo == nullptr || open_dev_id != dev_id || open_ch != chunk.channels || open_sr != chunk.sample_rate) {
+            close_wave();
+            WAVEFORMATEX wfx{};
+            wfx.wFormatTag      = WAVE_FORMAT_PCM;
+            wfx.nChannels       = chunk.channels;
+            wfx.nSamplesPerSec  = chunk.sample_rate;
+            wfx.wBitsPerSample  = 16;
+            wfx.nBlockAlign     = static_cast<WORD>(wfx.nChannels * 2);
+            wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+            const DWORD_PTR cb_arg = done_ev ? reinterpret_cast<DWORD_PTR>(done_ev) : 0;
+            const DWORD     flags  = done_ev ? CALLBACK_EVENT : CALLBACK_NULL;
+            if (::waveOutOpen(&hwo, dev_id, &wfx, cb_arg, 0, flags) != MMSYSERR_NOERROR || !hwo) {
+                hwo = nullptr;
+                core::log::warn("TTS", "Could not open Windows audio output device for TTS");
+                continue;
+            }
+            open_dev_id = dev_id;
+            open_ch     = chunk.channels;
+            open_sr     = chunk.sample_rate;
+        }
+
+        WAVEHDR hdr{};
+        hdr.lpData         = reinterpret_cast<LPSTR>(chunk.samples.data());
+        hdr.dwBufferLength = static_cast<DWORD>(chunk.samples.size() * sizeof(std::int16_t));
+
+        speaking_.store(true, std::memory_order_release);
+        last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
+        if (done_ev) { ::ResetEvent(done_ev); }
+
+        if (::waveOutPrepareHeader(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+            if (::waveOutWrite(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+                HANDLE handles[2]{done_ev, static_cast<HANDLE>(play_wake_event_)};
+                const DWORD n_handles = (done_ev && play_wake_event_) ? 2u : (done_ev ? 1u : 0u);
+                while ((hdr.dwFlags & WHDR_DONE) == 0 &&
+                       !stop_req_.load(std::memory_order_acquire) &&
+                       !cancel_cur_.load(std::memory_order_acquire)) {
+                    last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
+                    if (n_handles > 0) {
+                        (void)::WaitForMultipleObjects(n_handles, handles, FALSE, 120);
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+                if ((hdr.dwFlags & WHDR_DONE) == 0) {
+                    (void)::waveOutReset(hwo);
+                }
+            }
+            (void)::waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
+        }
+
+        bool more_queued = false;
+        {
+            const std::lock_guard plock{play_mu_};
+            more_queued = !play_queue_.empty();
+        }
+        if (!more_queued || cancel_cur_.load(std::memory_order_acquire)) {
+            speaking_.store(false, std::memory_order_release);
+        }
+        last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
+    }
+
+    close_wave();
+    speaking_.store(false, std::memory_order_release);
+    if (done_ev) { ::CloseHandle(done_ev); }
+}
+
+bool TtsEngine::speak_sherpa_local(const TtsConfig& cfg, const Job& job, std::string& err_out)
+{
+    if (cfg.sherpa_dll_path.empty()) {
+        err_out = "Sherpa-ONNX Audio Runtime is not installed (download in Models -> Section 5).";
+        return false;
+    }
+    if (cfg.sherpa_model_dir.empty() || cfg.sherpa_model_id.empty()) {
+        err_out = std::format("No local Sherpa TTS model installed for '{}'. Download one in Models -> Local TTS.",
+                              job.lang_code);
+        return false;
+    }
+
+    SherpaSynthStats stats{};
+    bool             any_chunk = false;
+    {
+        const std::lock_guard lock{local_mu_};
+        if (!sherpa_tts_.load_model(cfg.sherpa_dll_path,
+                                    cfg.sherpa_model_dir,
+                                    cfg.sherpa_model_id,
+                                    cfg.sherpa_threads,
+                                    cfg.sherpa_silence_scale,
+                                    &err_out)) {
+            return false;
+        }
+
+        const int sid = parse_speaker_id_or_default(cfg.voice, 0);
+        const bool ok = sherpa_tts_.synthesize_streaming(
+            job.text,
+            job.lang_code,
+            sid,
+            cfg.speed,
+            cfg.sherpa_silence_scale,
+            cfg.sherpa_flow_steps,
+            cfg.ref_audio_path,
+            cfg.ref_text,
+            [&](std::vector<std::int16_t> chunk, int sr) -> bool {
+                if (stop_req_.load(std::memory_order_acquire) || cancel_cur_.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                any_chunk = true;
+                enqueue_playback_chunk(PlayChunk{
+                    .samples            = std::move(chunk),
+                    .channels           = 1,
+                    .sample_rate        = static_cast<std::uint32_t>(sr),
+                    .volume             = cfg.volume,
+                    .output_device_name = cfg.output_device_name,
+                });
+                return true;
+            },
+            &cancel_cur_,
+            err_out,
+            &stats);
+
+        if (!ok) {
+            return any_chunk && (stop_req_.load(std::memory_order_acquire) || cancel_cur_.load(std::memory_order_acquire));
+        }
+    }
+
+    const double rtf = (stats.audio_s > 0.0) ? ((stats.total_ms / 1000.0) / stats.audio_s) : 0.0;
+    core::log::info("TTS", "Sherpa ({}): TTFA={:.0f} ms, total={:.0f} ms, audio={:.2f} s (RTF={:.2f}, chunks={})",
+                    cfg.sherpa_model_id, stats.ttfa_ms, stats.total_ms, stats.audio_s, rtf, stats.chunks);
+    return true;
 }
 
 bool TtsEngine::play_wav_bytes(std::span<const std::uint8_t> wav_bytes,
@@ -600,57 +1117,33 @@ bool TtsEngine::play_wav_bytes(std::span<const std::uint8_t> wav_bytes,
         err_out = "TTS returned unsupported audio format (expected WAV PCM)";
         return false;
     }
+    return play_pcm_samples(std::move(pcm.samples), pcm.channels, pcm.sample_rate,
+                            volume, output_device_name, err_out);
+}
 
-    const float gain = std::clamp(volume, 0.0f, 1.0f);
-    if (gain < 0.995f) {
-        for (std::int16_t& s : pcm.samples) {
-            s = static_cast<std::int16_t>(std::lround(static_cast<float>(s) * gain));
-        }
-    }
-
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag      = WAVE_FORMAT_PCM;
-    wfx.nChannels       = pcm.channels;
-    wfx.nSamplesPerSec  = pcm.sample_rate;
-    wfx.wBitsPerSample  = 16;
-    wfx.nBlockAlign     = static_cast<WORD>(wfx.nChannels * 2);
-    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-
-    const UINT dev_id = (output_device_name == "System Default Audio Output")
-        ? WAVE_MAPPER
-        : resolve_waveout_device_id(output_device_name);
-
-    HWAVEOUT hwo = nullptr;
-    if (::waveOutOpen(&hwo, dev_id, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hwo) {
-        err_out = "Could not open Windows audio output device for TTS";
+bool TtsEngine::play_pcm_samples(std::vector<std::int16_t> samples,
+                                 std::uint16_t             channels,
+                                 std::uint32_t             sample_rate,
+                                 float                     volume,
+                                 std::string_view          output_device_name,
+                                 std::string&              err_out)
+{
+    if (samples.empty() || channels == 0 || sample_rate < 8000) {
+        err_out = "TTS generated invalid or empty PCM buffer";
         return false;
     }
-
-    WAVEHDR hdr{};
-    hdr.lpData         = reinterpret_cast<LPSTR>(pcm.samples.data());
-    hdr.dwBufferLength = static_cast<DWORD>(pcm.samples.size() * sizeof(std::int16_t));
-
-    speaking_.store(true, std::memory_order_release);
-    last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
-
-    if (::waveOutPrepareHeader(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
-        if (::waveOutWrite(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
-            while ((hdr.dwFlags & WHDR_DONE) == 0 &&
-                   !stop_req_.load(std::memory_order_acquire) &&
-                   !cancel_cur_.load(std::memory_order_acquire)) {
-                last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-            if ((hdr.dwFlags & WHDR_DONE) == 0) {
-                (void)::waveOutReset(hwo);
-            }
-        }
-        (void)::waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
+    const bool want_specific = !output_device_name.empty() && output_device_name != "System Default Audio Output";
+    if (want_specific && resolve_waveout_device_id(output_device_name) == WAVE_MAPPER) {
+        err_out = std::format("Audio output device '{}' not available for TTS", output_device_name);
+        return false;
     }
-
-    (void)::waveOutClose(hwo);
-    speaking_.store(false, std::memory_order_release);
-    last_spoken_ms_.store(steady_ms_now(), std::memory_order_release);
+    enqueue_playback_chunk(PlayChunk{
+        .samples            = std::move(samples),
+        .channels           = channels,
+        .sample_rate        = sample_rate,
+        .volume             = volume,
+        .output_device_name = std::string{output_device_name},
+    });
     return true;
 }
 

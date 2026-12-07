@@ -543,4 +543,115 @@ FilterDecision filter_asr_output(std::string_view                raw_text,
     return d;
 }
 
+unsigned detect_utf8_scripts(std::string_view utf8) noexcept
+{
+    struct ScriptRange {
+        char32_t lo;
+        char32_t hi;
+        unsigned bit;
+    };
+    static constexpr ScriptRange k_ranges[] = {
+        {0x0041u, 0x005Au, script_latin},
+        {0x0061u, 0x007Au, script_latin},
+        {0x00C0u, 0x00D6u, script_latin},
+        {0x00D8u, 0x00F6u, script_latin},
+        {0x00F8u, 0x024Fu, script_latin},
+        {0x0370u, 0x03FFu, script_greek},
+        {0x0400u, 0x04FFu, script_cyrillic},
+        {0x0590u, 0x05FFu, script_hebrew},
+        {0x0600u, 0x06FFu, script_arabic},
+        {0x0900u, 0x097Fu, script_devanagari},
+        {0x0E00u, 0x0E7Fu, script_thai},
+        {0x1100u, 0x11FFu, script_hangul},
+        {0x1E00u, 0x1EFFu, script_latin},
+        {0x1F00u, 0x1FFFu, script_greek},
+        {0x3040u, 0x309Fu, script_kana},
+        {0x30A0u, 0x30FFu, script_kana},
+        {0x3130u, 0x318Fu, script_hangul},
+        {0x3400u, 0x4DBFu, script_han},
+        {0x4E00u, 0x9FFFu, script_han},
+        {0xAC00u, 0xD7AFu, script_hangul},
+        {0xF900u, 0xFAFFu, script_han},
+        {0xFF66u, 0xFF9Fu, script_kana},
+        {0x20000u, 0x2EBFFu, script_han},
+    };
+
+    auto is_cont = [&](std::size_t idx) noexcept -> bool {
+        return idx < utf8.size() && (static_cast<unsigned char>(utf8[idx]) & 0xc0u) == 0x80u;
+    };
+
+    unsigned mask = script_none;
+    for (std::size_t i = 0; i < utf8.size();) {
+        const auto b0 = static_cast<unsigned char>(utf8[i]);
+        char32_t   cp = 0;
+        if (b0 < 0x80u) {
+            cp = b0;
+            ++i;
+        } else if ((b0 & 0xe0u) == 0xc0u && is_cont(i + 1)) {
+            cp = (static_cast<char32_t>(b0 & 0x1fu) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3fu);
+            i += 2;
+        } else if ((b0 & 0xf0u) == 0xe0u && is_cont(i + 1) && is_cont(i + 2)) {
+            cp = (static_cast<char32_t>(b0 & 0x0fu) << 12) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3fu) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3fu);
+            i += 3;
+        } else if ((b0 & 0xf8u) == 0xf0u && is_cont(i + 1) && is_cont(i + 2) && is_cont(i + 3)) {
+            cp = (static_cast<char32_t>(b0 & 0x07u) << 18) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3fu) << 12) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3fu) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 3]) & 0x3fu);
+            i += 4;
+        } else {
+            ++i;
+            continue;
+        }
+
+        for (const auto& r : k_ranges) {
+            if (cp >= r.lo && cp <= r.hi) {
+                mask |= r.bit;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+bool matches_locked_asr_script(std::string_view text, std::string_view lang_code) noexcept
+{
+    if (lang_code.empty() || lang_code == "auto") { return true; }
+    const unsigned mask = detect_utf8_scripts(text);
+    if (mask == script_none) { return true; }
+
+    struct LangScriptRule {
+        std::string_view code;
+        unsigned         required_any;
+        unsigned         allowed;
+    };
+    static constexpr LangScriptRule k_rules[] = {
+        {"zh",    script_han,                  script_han | script_latin},
+        {"zh-tw", script_han,                  script_han | script_latin},
+        {"ja",    script_kana | script_han,    script_kana | script_han | script_latin},
+        {"ko",    script_hangul,               script_hangul | script_han | script_latin},
+        {"ru",    script_cyrillic,             script_cyrillic | script_latin},
+        {"uk",    script_cyrillic,             script_cyrillic | script_latin},
+        {"el",    script_greek,                script_greek | script_latin},
+        {"ar",    script_arabic,               script_arabic | script_latin},
+        {"hi",    script_devanagari,           script_devanagari | script_latin},
+        {"th",    script_thai,                 script_thai | script_latin},
+        {"he",    script_hebrew,               script_hebrew | script_latin},
+    };
+
+    unsigned required_any = script_latin;
+    unsigned allowed      = script_latin;
+    for (const auto& r : k_rules) {
+        if (r.code == lang_code) {
+            required_any = r.required_any;
+            allowed      = r.allowed;
+            break;
+        }
+    }
+    return (mask & required_any) != 0u && (mask & ~allowed) == 0u;
+}
+
 } // namespace vrctt::asr

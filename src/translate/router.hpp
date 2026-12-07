@@ -59,8 +59,9 @@ public:
         const core::Settings&                           settings,
         const core::EnvConfig&                          env,
         const core::Glossary&                           glossary,
-        const std::function<void(std::string_view acc)>& on_partial_text = {},
-        std::atomic<bool>*                              cancel_flag     = nullptr);
+        const std::function<void(std::string_view acc)>& on_partial_text      = {},
+        std::atomic<bool>*                              cancel_flag          = nullptr,
+        const std::function<void(std::string_view txt)>& on_translation_ready = {});
 
     // Translates directly via a single explicitly chosen provider (used for inline testing & benchmarking).
     [[nodiscard]] TranslationResult translate_with_provider(
@@ -69,8 +70,9 @@ public:
         const core::Settings&                           settings,
         const core::EnvConfig&                          env,
         const core::Glossary&                           glossary,
-        const std::function<void(std::string_view acc)>& on_partial_text = {},
-        std::atomic<bool>*                              cancel_flag     = nullptr);
+        const std::function<void(std::string_view acc)>& on_partial_text      = {},
+        std::atomic<bool>*                              cancel_flag          = nullptr,
+        const std::function<void(std::string_view txt)>& on_translation_ready = {});
 
     void stop_local() { llama_.stop(); }
     // Boots `llama-server` in the background and runs a 1-token warmup pass on GPU so utterance #1 has no cold-start stall.
@@ -87,7 +89,8 @@ private:
                                   const core::Settings&                           settings,
                                   const core::Glossary&                           glossary,
                                   const std::function<void(std::string_view acc)>& on_partial_text,
-                                  std::atomic<bool>*                              cancel_flag);
+                                  std::atomic<bool>*                              cancel_flag,
+                                  const std::function<void(std::string_view txt)>& on_translation_ready);
 
     core::ModelManager& models_;
     LlamaServerManager  llama_;

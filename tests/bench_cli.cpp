@@ -1,6 +1,9 @@
+#include "asr/hallucination_filter.hpp"
 #include "asr/qwen_asr_engine.hpp"
 #include "asr/sherpa_engine.hpp"
 #include "asr/whisper_engine.hpp"
+#include "audio/sherpa_tts_engine.hpp"
+#include "core/env.hpp"
 #include "core/glossary.hpp"
 #include "core/json.hpp"
 #include "core/log.hpp"
@@ -8,6 +11,7 @@
 #include "core/paths.hpp"
 #include "core/settings.hpp"
 #include "core/text.hpp"
+#include "translate/google_translator.hpp"
 #include "translate/llama_server_mgr.hpp"
 #include "translate/openai_translator.hpp"
 #include "translate/router.hpp"
@@ -15,6 +19,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -25,6 +30,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -160,7 +166,8 @@ int run_asr_bench(const std::string& model_id,
                   int                threads,
                   int                beam_size,
                   bool               dyn_ctx,
-                  int                port)
+                  int                port,
+                  const std::string& sherpa_lang)
 {
     core::ModelManager models;
     const auto*        entry = models.find(model_id);
@@ -198,7 +205,8 @@ int run_asr_bench(const std::string& model_id,
     } else if (is_sherpa) {
         loaded = sherpa.load_model(models.sherpa_dll_path(),
                                    models.path_for_id(model_id),
-                                   model_id, threads, &load_err);
+                                   model_id, threads, &load_err,
+                                   sherpa_lang.empty() ? std::string_view{"auto"} : std::string_view{sherpa_lang});
     } else {
         loaded = whisper.load_model(models.path_for_id(model_id), use_gpu, &load_err, "en", -1);
     }
@@ -255,10 +263,13 @@ int run_asr_bench(const std::string& model_id,
         asr::TranscribeResult tr = is_qwen
             ? qwen.transcribe(req)
             : (is_sherpa ? sherpa.transcribe(req) : whisper.transcribe(0, req));
+        const auto filt = asr::filter_asr_output(tr.text, tr.avg_no_speech_prob, {}, tr.avg_logprob);
         row.set("ok", tr.ok);
         row.set("elapsed_ms", tr.elapsed_ms);
         row.set("rtf", dur_s > 0.0 ? (tr.elapsed_ms / 1000.0) / dur_s : 0.0);
         row.set("text", tr.text);
+        row.set("filtered_keep", filt.keep);
+        row.set("filtered_text", filt.cleaned_text);
         row.set("detected_lang", tr.detected_language);
         row.set("avg_logprob", static_cast<double>(tr.avg_logprob));
         if (!tr.ok) { row.set("error", tr.error); }
@@ -280,17 +291,24 @@ int run_translate_bench(const std::string& model_id,
                         int                gpu_layers,
                         int                threads,
                         bool               low_lag,
-                        int                port)
+                        int                port,
+                        bool               back_check,
+                        bool               low_prio,
+                        bool               reserve_cores,
+                        const std::string& provider_mode)
 {
     core::ModelManager models;
-    const auto*        entry = models.find(model_id);
-    if (!entry) {
-        std::cerr << "Unknown model ID: " << model_id << "\n";
-        return 2;
-    }
-    if (!models.is_installed(model_id)) {
-        std::cerr << "Model not installed: " << model_id << "\n";
-        return 3;
+    const bool         is_local = (provider_mode.empty() || provider_mode == "local");
+    const auto*        entry    = is_local ? models.find(model_id) : nullptr;
+    if (is_local) {
+        if (!entry) {
+            std::cerr << "Unknown model ID: " << model_id << "\n";
+            return 2;
+        }
+        if (!models.is_installed(model_id)) {
+            std::cerr << "Model not installed: " << model_id << "\n";
+            return 3;
+        }
     }
 
     const std::string txt = read_text_file(cases_path);
@@ -317,31 +335,41 @@ int run_translate_bench(const std::string& model_id,
     }
 
     translate::LlamaServerManager llama;
-    translate::LlamaLaunchOptions lopts{};
-    lopts.port                 = port;
-    lopts.use_gpu              = use_gpu;
-    lopts.gpu_layers           = gpu_layers;
-    lopts.gpu_device           = -1;
-    lopts.cpu_threads          = threads;
-    lopts.context_size         = 2048;
-    lopts.low_priority         = false;
-    lopts.reserve_vrchat_cores = false;
-    lopts.low_lag_microbatch   = low_lag;
+    core::EnvConfig               env = core::load_env(core::paths::resolve_env_file());
+    double                        load_ms = 0.0;
+    bool                          booted  = true;
+    std::string                   boot_err;
 
-    std::string boot_err;
-    const auto  t_load0 = std::chrono::steady_clock::now();
-    const bool  booted  = llama.ensure_running(models.llama_server_exe_path(),
-                                               models.path_for_id(model_id), lopts, &boot_err);
-    const auto  t_load1 = std::chrono::steady_clock::now();
-    const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+    if (is_local) {
+        translate::LlamaLaunchOptions lopts{};
+        lopts.port                 = port;
+        lopts.use_gpu              = use_gpu;
+        lopts.gpu_layers           = gpu_layers;
+        lopts.gpu_device           = -1;
+        lopts.cpu_threads          = threads;
+        lopts.context_size         = 2048;
+        lopts.low_priority         = low_prio;
+        lopts.reserve_vrchat_cores = reserve_cores;
+        lopts.low_lag_microbatch   = low_lag;
+
+        const auto t_load0 = std::chrono::steady_clock::now();
+        booted             = llama.ensure_running(models.llama_server_exe_path(),
+                                                  models.path_for_id(model_id), lopts, &boot_err);
+        const auto t_load1 = std::chrono::steady_clock::now();
+        load_ms            = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+    }
 
     core::Json root = core::Json::object();
+    root.set("provider", is_local ? "local" : provider_mode);
     root.set("model_id", model_id);
-    root.set("model_name", entry->name);
+    root.set("model_name", entry ? entry->name : model_id);
     root.set("use_gpu", use_gpu);
     root.set("gpu_layers", use_gpu ? gpu_layers : 0);
     root.set("threads", threads);
     root.set("low_lag_microbatch", low_lag);
+    root.set("back_check", back_check);
+    root.set("low_priority", low_prio);
+    root.set("reserve_cores", reserve_cores);
     root.set("load_ms", load_ms);
     root.set("loaded", booted);
     if (!booted) {
@@ -351,24 +379,35 @@ int run_translate_bench(const std::string& model_id,
     }
 
     translate::EndpointSpec ep;
-    ep.name                 = "Local (" + model_id + ")";
-    ep.base_url             = llama.endpoint_url();
-    ep.model                = "local";
-    ep.timeout_ms           = 45000;
-    ep.plamo3_format        = model_id.starts_with("plamo-3-translate");
-    ep.hymt15_format        = model_id.starts_with("hymt-") || model_id.starts_with("hymt3-");
-    ep.llama_no_think       = model_id.starts_with("qwen3.5-") ||
-                              model_id.starts_with("qwen3-") ||
-                              model_id.starts_with("gemma-4-") ||
-                              model_id.starts_with("hymt3-");
-    ep.try_disable_thinking = ep.llama_no_think;
-    ep.compact_prompt       = !ep.plamo3_format && !ep.hymt15_format &&
-                              (model_id.find("1.8b") != std::string::npos ||
-                               model_id.find("-2b-") != std::string::npos ||
-                               model_id.starts_with("tiny-aya-"));
+    if (is_local) {
+        ep.name                 = "Local (" + model_id + ")";
+        ep.base_url             = llama.endpoint_url();
+        ep.model                = "local";
+        ep.timeout_ms           = 45000;
+        ep.plamo3_format        = model_id.starts_with("plamo-3-translate");
+        ep.hymt15_format        = model_id.starts_with("hymt-") || model_id.starts_with("hymt3-");
+        ep.llama_no_think       = model_id.starts_with("qwen3.5-") ||
+                                  model_id.starts_with("qwen3-") ||
+                                  model_id.starts_with("gemma-4-") ||
+                                  model_id.starts_with("hymt3-");
+        ep.try_disable_thinking = ep.llama_no_think;
+        ep.compact_prompt       = !ep.plamo3_format && !ep.hymt15_format &&
+                                  (model_id.find("0.8b") != std::string::npos ||
+                                   model_id.find("1.8b") != std::string::npos ||
+                                   model_id.find("-2b-") != std::string::npos ||
+                                   model_id.starts_with("tiny-aya-"));
+    } else if (provider_mode == "opencode") {
+        ep.name                 = "OpenCode (" + (model_id.empty() ? env.opencode_model : model_id) + ")";
+        ep.base_url             = env.opencode_base_url;
+        ep.api_key              = env.opencode_api_key;
+        ep.model                = model_id.empty() ? env.opencode_model : model_id;
+        ep.timeout_ms           = 12000;
+        ep.try_disable_thinking = true;
+        ep.send_opencode_header = true;
+    }
 
-    // Warmup call (1 short sentence) so JIT/KV-cache startup doesn't skew case #1.
-    {
+    if (is_local) {
+        // Warmup call (1 short sentence) so JIT/KV-cache startup doesn't skew case #1.
         core::Settings warm_s;
         warm_s.my_language     = "en";
         warm_s.target_language = "ja";
@@ -393,13 +432,18 @@ int run_translate_bench(const std::string& model_id,
             s.my_language     = src;
             s.target_language = dst;
             s.tone            = parse_tone(tone);
-            s.show_back_check = false;
+            s.show_back_check = back_check;
 
             translate::TranslationRequest req;
             req.dir         = core::UtteranceDirection::outgoing_ru_to_ja;
             req.source_text = text;
 
-            auto tr = translate::run_openai_compat_translation(ep, req, s, glossary);
+            translate::TranslationResult tr;
+            if (provider_mode == "google") {
+                tr = translate::run_google_free_translation(req, s, nullptr);
+            } else {
+                tr = translate::run_openai_compat_translation(ep, req, s, glossary);
+            }
 
             core::Json row = core::Json::object();
             row.set("id", cid);
@@ -410,14 +454,326 @@ int run_translate_bench(const std::string& model_id,
             row.set("source", text);
             row.set("ok", tr.ok);
             row.set("elapsed_ms", tr.elapsed_ms);
+            row.set("ttft_ms", tr.ttft_ms);
+            row.set("line1_ms", tr.line1_ms);
             row.set("translation", tr.translation);
+            if (!tr.reading_or_check.empty()) { row.set("check", tr.reading_or_check); }
             if (!tr.ok) { row.set("error", tr.error); }
             results.push(std::move(row));
         }
     }
 
-    llama.stop();
+    if (is_local) { llama.stop(); }
     root.set("results", std::move(results));
+    std::cout << root.dump(true) << "\n";
+    return 0;
+}
+
+int run_tts_bench(const std::string& model_id,
+                  const std::string& cases_path,
+                  int                threads,
+                  int                flow_steps,
+                  float              speed,
+                  int                speaker_id,
+                  const std::string& override_dir)
+{
+    core::ModelManager models;
+    const auto*        entry = models.find(model_id);
+    if (!entry) {
+        std::cerr << "Unknown TTS model ID: " << model_id << "\n";
+        return 2;
+    }
+    const std::string mdir = override_dir.empty() ? models.path_for_id(model_id) : override_dir;
+    if (override_dir.empty() && !models.is_tts_runnable(model_id)) {
+        std::cerr << "TTS model not runnable (installed=" << models.is_installed(model_id)
+                  << ", sherpa_tts=" << models.sherpa_runtime_has_tts() << "): " << model_id << "\n";
+        return 3;
+    }
+
+    const std::string txt = read_text_file(cases_path);
+    const auto        j   = core::Json::parse(txt);
+    if (!j || !j->is_array()) {
+        std::cerr << "Invalid TTS cases JSON array: " << cases_path << "\n";
+        return 4;
+    }
+
+    audio::SherpaTtsEngine tts;
+    std::string            load_err;
+    const auto             t_load0 = std::chrono::steady_clock::now();
+    const bool             loaded  = tts.load_model(models.sherpa_dll_path(),
+                                                    mdir,
+                                                    model_id, threads, 0.2f, &load_err);
+    const auto             t_load1 = std::chrono::steady_clock::now();
+    const double           load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+    core::Json root = core::Json::object();
+    root.set("model_id", model_id);
+    root.set("model_name", entry->name);
+    root.set("threads", threads);
+    root.set("flow_steps", flow_steps);
+    root.set("speed", static_cast<double>(speed));
+    root.set("speaker_id", speaker_id);
+    root.set("load_ms", load_ms);
+    root.set("loaded", loaded);
+    root.set("sample_rate", tts.sample_rate());
+    root.set("num_speakers", tts.num_speakers());
+    if (!loaded) {
+        root.set("load_error", load_err);
+        std::cout << root.dump(true) << "\n";
+        return 1;
+    }
+
+    core::Json results = core::Json::array();
+    for (const auto& c : *j->as_array()) {
+        const std::string cid  = c.find("id") ? std::string{c.find("id")->as_string()} : "";
+        const std::string lang = c.find("lang") ? std::string{c.find("lang")->as_string()} : "en";
+        const std::string text = c.find("text") ? std::string{c.find("text")->as_string()} : "";
+        if (!entry->supports_language(lang)) { continue; }
+
+        std::vector<std::int16_t> pcm;
+        int                       sr = 0;
+        std::string               err;
+        audio::SherpaSynthStats   sstats{};
+        const auto                t0 = std::chrono::steady_clock::now();
+        const bool                ok = tts.synthesize(text, lang, speaker_id, speed, 0.2f, flow_steps,
+                                                      {}, {}, pcm, sr, err, &sstats);
+        const auto                t1 = std::chrono::steady_clock::now();
+        const double              ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        double audio_s = (ok && sr > 0) ? (static_cast<double>(pcm.size()) / static_cast<double>(sr)) : 0.0;
+        double sum_sq  = 0.0;
+        double mean_dc = 0.0;
+        int    peak    = 0;
+        int    clipped = 0;
+        for (std::int16_t s : pcm) {
+            const int a = std::abs(static_cast<int>(s));
+            if (a > peak) { peak = a; }
+            if (a >= 32766) { ++clipped; }
+            const double f = static_cast<double>(s) / 32768.0;
+            sum_sq += f * f;
+            mean_dc += f;
+        }
+        const double rms = pcm.empty() ? 0.0 : std::sqrt(sum_sq / static_cast<double>(pcm.size()));
+        const double dc  = pcm.empty() ? 0.0 : std::abs(mean_dc / static_cast<double>(pcm.size()));
+
+        core::Json row = core::Json::object();
+        row.set("id", cid);
+        row.set("lang", lang);
+        row.set("chars", static_cast<double>(core::text::utf8_char_count(text)));
+        row.set("ok", ok);
+        row.set("elapsed_ms", ms);
+        row.set("ttfa_ms", sstats.ttfa_ms);
+        row.set("chunks", static_cast<double>(sstats.chunks));
+        row.set("audio_s", audio_s);
+        row.set("rtf", audio_s > 0.0 ? (ms / 1000.0) / audio_s : 0.0);
+        row.set("rms", rms);
+        row.set("peak", static_cast<double>(peak) / 32768.0);
+        row.set("dc_offset", dc);
+        row.set("clipped", static_cast<double>(clipped));
+        if (!ok) { row.set("error", err); }
+        results.push(std::move(row));
+    }
+
+    tts.unload_model();
+    root.set("results", std::move(results));
+    std::cout << root.dump(true) << "\n";
+    return 0;
+}
+
+int run_vad_bench(const std::string& model_id, const std::string& wav_list_path, int threads)
+{
+    core::ModelManager models;
+    if (!models.is_installed(model_id)) {
+        std::cerr << "VAD/Denoiser model not installed: " << model_id << "\n";
+        return 3;
+    }
+
+    const std::string list_txt = read_text_file(wav_list_path);
+    const auto        list_j   = core::Json::parse(list_txt);
+    if (!list_j || !list_j->is_array()) { return 4; }
+
+    asr::WhisperEngine                     whisper;
+    std::unique_ptr<asr::SileroVadInstance> silero;
+    asr::SherpaTenVadInstance              ten;
+    asr::SherpaGtcrnDenoiser               gtcrn;
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    bool       loaded  = false;
+    if (model_id == "silero-vad-v6") {
+        (void)whisper.ensure_dll_loaded(nullptr);
+        silero = whisper.create_vad();
+        loaded = silero && silero->load(models.path_for_id(model_id), threads);
+    } else if (model_id == "ten-vad") {
+        loaded = ten.load(models.sherpa_dll_path(), models.path_for_id(model_id), 0.45f, threads);
+    } else if (model_id == "gtcrn-denoiser") {
+        loaded = gtcrn.load(models.sherpa_dll_path(), models.path_for_id(model_id), threads);
+    }
+    const auto   t_load1 = std::chrono::steady_clock::now();
+    const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+    core::Json root = core::Json::object();
+    root.set("model_id", model_id);
+    root.set("threads", threads);
+    root.set("load_ms", load_ms);
+    root.set("loaded", loaded);
+    if (!loaded) {
+        std::cout << root.dump(true) << "\n";
+        return 1;
+    }
+
+    core::Json results = core::Json::array();
+    for (const auto& item : *list_j->as_array()) {
+        const std::string clip_id  = item.find("id") ? std::string{item.find("id")->as_string()} : "";
+        const std::string wav_path = item.find("wav") ? std::string{item.find("wav")->as_string()} : "";
+        std::vector<float> pcm;
+        std::string        werr;
+        if (!load_wav_16k_mono(wav_path, pcm, werr)) { continue; }
+        const double dur_s = static_cast<double>(pcm.size()) / 16000.0;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        double     speech_ratio = 0.0;
+        bool       ok           = false;
+        if (model_id == "gtcrn-denoiser") {
+            ok = gtcrn.denoise_inplace(pcm);
+        } else {
+            std::vector<float> probs;
+            if (model_id == "silero-vad-v6") {
+                silero->reset_state();
+                ok = silero->evaluate(pcm, probs);
+            } else {
+                ten.reset_state();
+                ok = ten.evaluate(pcm, probs);
+            }
+            if (ok && !probs.empty()) {
+                int active = 0;
+                for (float p : probs) { if (p >= 0.45f) { ++active; } }
+                speech_ratio = static_cast<double>(active) / static_cast<double>(probs.size());
+            }
+        }
+        const auto   t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        core::Json row = core::Json::object();
+        row.set("id", clip_id);
+        row.set("duration_s", dur_s);
+        row.set("ok", ok);
+        row.set("elapsed_ms", ms);
+        row.set("rtf", dur_s > 0.0 ? (ms / 1000.0) / dur_s : 0.0);
+        row.set("speech_ratio", speech_ratio);
+        results.push(std::move(row));
+    }
+
+    root.set("results", std::move(results));
+    std::cout << root.dump(true) << "\n";
+    return 0;
+}
+
+int run_concurrent_bench(const std::string& asr_model_id,
+                         const std::string& tts_model_id,
+                         const std::string& wav_path,
+                         int                asr_threads,
+                         int                tts_threads,
+                         int                tts_steps,
+                         int                iters)
+{
+    core::ModelManager models;
+    std::vector<float> pcm;
+    std::string        werr;
+    if (!load_wav_16k_mono(wav_path, pcm, werr)) {
+        std::cerr << werr << "\n";
+        return 4;
+    }
+
+    const bool is_sherpa_asr = asr_model_id.starts_with("sherpa-");
+    asr::SherpaAsrEngine sherpa_asr;
+    asr::WhisperEngine   whisper_asr;
+    audio::SherpaTtsEngine tts;
+
+    std::string err;
+    bool asr_ok = is_sherpa_asr
+        ? sherpa_asr.load_model(models.sherpa_dll_path(), models.path_for_id(asr_model_id), asr_model_id, asr_threads, &err, "ru")
+        : whisper_asr.load_model(models.path_for_id(asr_model_id), true, &err, "ru", -1);
+    bool tts_ok = tts.load_model(models.sherpa_dll_path(), models.path_for_id(tts_model_id), tts_model_id, tts_threads, 0.2f, &err);
+    if (!asr_ok || !tts_ok) {
+        std::cerr << "Load failed: " << err << "\n";
+        return 1;
+    }
+
+    auto run_one_asr = [&]() -> double {
+        asr::TranscribeRequest req{};
+        req.samples_16k = pcm;
+        req.language    = "ru";
+        req.threads     = asr_threads;
+        req.beam_size   = 1;
+        req.dynamic_audio_ctx = true;
+        auto r = is_sherpa_asr ? sherpa_asr.transcribe(req) : whisper_asr.transcribe(0, req);
+        return r.elapsed_ms;
+    };
+
+    const std::string tts_lang = (tts_model_id.find("zh") != std::string::npos) ? "zh" : "ko";
+    const std::string tts_text = (tts_lang == "zh")
+        ? "你好！我刚刚进这个世界，麦克风听得清楚吗？我们待会儿去拍几张照片吧。"
+        : "안녕! 방금 이 월드에 들어왔는데 마이크 잘 들려? 우리 이따가 사진 좀 찍자.";
+
+    auto run_one_tts = [&]() -> double {
+        std::vector<std::int16_t> out;
+        int sr = 0;
+        std::string terr;
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)tts.synthesize(tts_text, tts_lang, 0, 1.0f, 0.2f, tts_steps, {}, {}, out, sr, terr);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    // Warmup
+    (void)run_one_asr();
+    (void)run_one_tts();
+
+    // Solo baseline
+    double asr_solo = 0.0, tts_solo = 0.0;
+    for (int i = 0; i < iters; ++i) { asr_solo += run_one_asr(); }
+    for (int i = 0; i < iters; ++i) { tts_solo += run_one_tts(); }
+    asr_solo /= std::max(1, iters);
+    tts_solo /= std::max(1, iters);
+
+    // Concurrent: continuous TTS load while measuring ASR, and vice versa
+    std::atomic<bool> stop_bg{false};
+    std::thread bg_tts([&] {
+        while (!stop_bg.load(std::memory_order_acquire)) {
+            (void)run_one_tts();
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    double asr_under_tts = 0.0;
+    for (int i = 0; i < iters; ++i) { asr_under_tts += run_one_asr(); }
+    stop_bg.store(true, std::memory_order_release);
+    bg_tts.join();
+    asr_under_tts /= std::max(1, iters);
+
+    stop_bg.store(false, std::memory_order_release);
+    std::thread bg_asr([&] {
+        while (!stop_bg.load(std::memory_order_acquire)) {
+            (void)run_one_asr();
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    double tts_under_asr = 0.0;
+    for (int i = 0; i < iters; ++i) { tts_under_asr += run_one_tts(); }
+    stop_bg.store(true, std::memory_order_release);
+    bg_asr.join();
+    tts_under_asr /= std::max(1, iters);
+
+    core::Json root = core::Json::object();
+    root.set("asr_model", asr_model_id);
+    root.set("tts_model", tts_model_id);
+    root.set("asr_threads", asr_threads);
+    root.set("tts_threads", tts_threads);
+    root.set("tts_steps", tts_steps);
+    root.set("asr_solo_ms", asr_solo);
+    root.set("asr_under_tts_ms", asr_under_tts);
+    root.set("asr_slowdown_x", asr_solo > 0.0 ? asr_under_tts / asr_solo : 1.0);
+    root.set("tts_solo_ms", tts_solo);
+    root.set("tts_under_asr_ms", tts_under_asr);
+    root.set("tts_slowdown_x", tts_solo > 0.0 ? tts_under_asr / tts_solo : 1.0);
     std::cout << root.dump(true) << "\n";
     return 0;
 }
@@ -430,39 +786,76 @@ int main(int argc, char** argv)
 
     std::string mode;
     std::string model_id;
+    std::string model2_id;
+    std::string model_dir;
     std::string input_path;
-    bool        use_gpu    = true;
-    int         gpu_layers = 99;
-    int         threads    = 6;
-    int         beam_size  = 1;
-    bool        dyn_ctx    = true;
-    bool        low_lag    = true;
-    int         port       = 18891;
+    std::string lang;
+    std::string provider;
+    bool        use_gpu       = true;
+    int         gpu_layers    = 99;
+    int         threads       = 6;
+    int         threads2      = 2;
+    int         beam_size     = 1;
+    bool        dyn_ctx       = true;
+    bool        low_lag       = true;
+    bool        back_check    = false;
+    bool        low_prio      = false;
+    bool        reserve_cores = false;
+    int         port          = 18891;
+    int         steps         = 5;
+    int         sid           = 0;
+    int         iters         = 5;
+    float       speed         = 1.0f;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view k{argv[i]};
         const std::string      v{argv[i + 1]};
-        if (k == "--mode")      { mode = v; }
+        if (k == "--mode")         { mode = v; }
         else if (k == "--model")   { model_id = v; }
+        else if (k == "--model2")  { model2_id = v; }
+        else if (k == "--model-dir"){ model_dir = v; }
         else if (k == "--input")   { input_path = v; }
+        else if (k == "--lang")    { lang = v; }
+        else if (k == "--provider"){ provider = v; }
         else if (k == "--gpu")     { use_gpu = (v != "0" && v != "false"); }
         else if (k == "--ngl")     { gpu_layers = std::atoi(v.c_str()); }
         else if (k == "--threads") { threads = std::atoi(v.c_str()); }
+        else if (k == "--threads2"){ threads2 = std::atoi(v.c_str()); }
         else if (k == "--beam")    { beam_size = std::atoi(v.c_str()); }
         else if (k == "--dynctx")  { dyn_ctx = (v != "0" && v != "false"); }
         else if (k == "--lowlag")  { low_lag = (v != "0" && v != "false"); }
+        else if (k == "--backcheck"){ back_check = (v != "0" && v != "false"); }
+        else if (k == "--lowprio") { low_prio = (v != "0" && v != "false"); }
+        else if (k == "--reserve") { reserve_cores = (v != "0" && v != "false"); }
         else if (k == "--port")    { port = std::atoi(v.c_str()); }
+        else if (k == "--steps")   { steps = std::atoi(v.c_str()); }
+        else if (k == "--sid")     { sid = std::atoi(v.c_str()); }
+        else if (k == "--iters")   { iters = std::atoi(v.c_str()); }
+        else if (k == "--speed")   { speed = std::strtof(v.c_str(), nullptr); }
     }
 
     if (mode == "asr") {
-        return run_asr_bench(model_id, input_path, use_gpu, threads, beam_size, dyn_ctx, port);
+        return run_asr_bench(model_id, input_path, use_gpu, threads, beam_size, dyn_ctx, port, lang);
     }
     if (mode == "translate") {
-        return run_translate_bench(model_id, input_path, use_gpu, gpu_layers, threads, low_lag, port);
+        return run_translate_bench(model_id, input_path, use_gpu, gpu_layers, threads, low_lag, port,
+                                   back_check, low_prio, reserve_cores, provider);
+    }
+    if (mode == "tts") {
+        return run_tts_bench(model_id, input_path, threads, steps, speed, sid, model_dir);
+    }
+    if (mode == "vad") {
+        return run_vad_bench(model_id, input_path, threads);
+    }
+    if (mode == "concurrent") {
+        return run_concurrent_bench(model_id, model2_id, input_path, threads, threads2, steps, iters);
     }
 
     std::cerr << "Usage:\n"
-              << "  vrc_rtt_bench --mode asr --model <id> --input <wavs.json> [--gpu 0|1] [--threads N] [--beam 1|2] [--dynctx 0|1]\n"
-              << "  vrc_rtt_bench --mode translate --model <id> --input <cases.json> [--gpu 0|1] [--ngl 99] [--threads N] [--lowlag 0|1]\n";
+              << "  vrc_rtt_bench --mode asr --model <id> --input <wavs.json> [--gpu 0|1] [--threads N] [--beam 1|2] [--dynctx 0|1] [--lang auto|ja|...]\n"
+              << "  vrc_rtt_bench --mode translate --model <id> --input <cases.json> [--provider local|google|opencode] [--gpu 0|1] [--ngl 99] [--threads N] [--lowlag 0|1] [--backcheck 0|1]\n"
+              << "  vrc_rtt_bench --mode tts --model <id> --input <tts_cases.json> [--threads N] [--steps N] [--speed 1.0] [--sid 0]\n"
+              << "  vrc_rtt_bench --mode vad --model <silero-vad-v6|ten-vad|gtcrn-denoiser> --input <wavs.json> [--threads N]\n"
+              << "  vrc_rtt_bench --mode concurrent --model <asr_id> --model2 <tts_id> --input <wav> [--threads N] [--threads2 N] [--steps N]\n";
     return 1;
 }

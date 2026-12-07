@@ -29,7 +29,9 @@ set(VRCRTT_CORE_SOURCES
     core/text.cpp
     audio/noise_suppressor.cpp
     audio/resampler.cpp
+    audio/sherpa_tts_engine.cpp
     audio/tts_engine.cpp
+    audio/tts_server_mgr.cpp
     audio/wasapi_capture.cpp
     asr/hallucination_filter.cpp
     asr/qwen_asr_engine.cpp

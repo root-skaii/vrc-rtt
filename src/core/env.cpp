@@ -87,7 +87,7 @@ EnvConfig load_env(std::string_view explicit_path)
 
     cfg.opencode_api_key       = pick("OPENCODE_API_KEY");
     cfg.opencode_base_url      = pick("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1");
-    cfg.opencode_model         = pick("OPENCODE_MODEL", "deepseek-v4.1-flash");
+    cfg.opencode_model         = pick("OPENCODE_MODEL", "qwen3.8-flash");
     cfg.dashscope_api_key      = pick("DASHSCOPE_API_KEY");
     cfg.dashscope_region       = pick("DASHSCOPE_REGION", "intl");
     cfg.dashscope_mt_model     = pick("DASHSCOPE_MT_MODEL", "qwen-mt-flash");

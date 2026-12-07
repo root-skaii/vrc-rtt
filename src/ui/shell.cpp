@@ -88,21 +88,29 @@ void Shell::refresh_audio_devices()
     }
 }
 
+void Shell::sync_tts_voice_idx()
+{
+    tts_voice_idx_ = 0;
+    for (std::size_t i = 0; i < tts_voices_.size(); ++i) {
+        const auto& v = tts_voices_[i];
+        if (!settings_.tts_voice.empty() &&
+            (v.name == settings_.tts_voice || v.id == settings_.tts_voice)) {
+            tts_voice_idx_ = static_cast<int>(i) + 1;
+            break;
+        }
+    }
+}
+
 void Shell::refresh_tts_devices()
 {
     tts_enum_loaded_ = true;
     tts_voices_      = audio::enumerate_windows_tts_voices();
     tts_voice_labels_.clear();
     tts_voice_labels_.emplace_back("Auto (Match Language)");
-    tts_voice_idx_ = 0;
-    for (std::size_t i = 0; i < tts_voices_.size(); ++i) {
-        const auto& v = tts_voices_[i];
+    for (const auto& v : tts_voices_) {
         tts_voice_labels_.push_back(v.is_onecore ? std::format("{} [OneCore]", v.name) : v.name);
-        if (!settings_.tts_voice.empty() &&
-            (v.name == settings_.tts_voice || v.id == settings_.tts_voice)) {
-            tts_voice_idx_ = static_cast<int>(i) + 1;
-        }
     }
+    sync_tts_voice_idx();
 
     tts_outputs_ = audio::enumerate_tts_output_devices();
     tts_out_idx_ = 0;
@@ -112,6 +120,88 @@ void Shell::refresh_tts_devices()
             break;
         }
     }
+}
+
+void Shell::queue_model_download(const core::ModelCatalogEntry& entry)
+{
+    const std::string id_copy = entry.id;
+    const auto        k       = entry.kind;
+    (void)models_.start_download(
+        id_copy,
+        win_.waker(),
+        [this, k](std::string finished_id, bool ok) {
+            const std::lock_guard lock{finished_dl_mu_};
+            finished_downloads_.push_back({std::move(finished_id), k, ok});
+        });
+}
+
+void Shell::auto_sync_tts_cable_for_direction()
+{
+    if (!tts_enum_loaded_) { refresh_tts_devices(); }
+    if (settings_.tts_setup_mode != 0) { return; }
+
+    const std::string cable = audio::detect_virtual_audio_cable(tts_outputs_);
+    if (settings_.tts_direction == 1 || settings_.tts_direction == 2) {
+        if ((settings_.tts_output_device.empty() || settings_.tts_output_device == "System Default Audio Output") &&
+            !cable.empty()) {
+            settings_.tts_output_device = cable;
+        }
+    } else if (!cable.empty() && settings_.tts_output_device == cable) {
+        // Prevent routing Incoming readback into a Virtual Cable feedback loop.
+        settings_.tts_output_device.clear();
+    }
+
+    tts_out_idx_ = 0;
+    for (std::size_t i = 0; i < tts_outputs_.size(); ++i) {
+        if (!settings_.tts_output_device.empty() && tts_outputs_[i] == settings_.tts_output_device) {
+            tts_out_idx_ = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
+void Shell::start_auto_tts_setup()
+{
+    auto_sync_tts_cable_for_direction();
+
+    const std::string tts_lang = (settings_.tts_direction == 1) ? settings_.target_language : settings_.my_language;
+    std::string       rec_id   = models_.resolve_tts_model(tts_lang, {});
+    if (rec_id.empty() && settings_.tts_direction == 2) {
+        rec_id = models_.resolve_tts_model(settings_.target_language, {});
+    }
+
+    const bool need_runtime = !models_.sherpa_runtime_has_tts();
+    const bool need_model   = !rec_id.empty() && !models_.is_installed(rec_id);
+
+    if (!need_runtime && !need_model) {
+        settings_.tts_provider        = 4;
+        settings_.tts_sherpa_model_id.clear();
+        settings_.tts_voice.clear();
+        pending_auto_tts_activate_ = false;
+        pending_auto_tts_model_id_.clear();
+        settings_.save_current_pair_profile();
+        (void)settings_.save(core::paths::settings_file());
+        coord_.sync_language_and_tts();
+        return;
+    }
+
+    pending_auto_tts_activate_ = true;
+    pending_auto_tts_model_id_ = rec_id;
+
+    if (need_runtime) {
+        if (models_.is_installed("sherpa-runtime")) {
+            coord_.unload_sherpa_runtime();
+        }
+        if (const auto* rt = models_.find("sherpa-runtime")) {
+            queue_model_download(*rt);
+        }
+    }
+    if (need_model) {
+        if (const auto* tm = models_.find(rec_id)) {
+            queue_model_download(*tm);
+        }
+    }
+    (void)settings_.save(core::paths::settings_file());
 }
 
 platform::HitZone Shell::hit_test(vec2 pt) const
@@ -169,6 +259,7 @@ void Shell::reconcile_asr_for_languages(std::string_view prev_mic_asr, std::stri
 
     settings_.save_current_pair_profile();
     (void)settings_.save(core::paths::settings_file());
+    if (tts_enum_loaded_) { sync_tts_voice_idx(); }
     coord_.sync_language_and_tts();
     coord_.reload_asr_models(false);
 }
@@ -211,8 +302,20 @@ void Shell::drain_finished_downloads()
     if (batch.empty()) { return; }
 
     bool reload_asr = false;
+    bool reload_tts = false;
     bool save_cfg   = false;
     for (const auto& fd : batch) {
+        if (!fd.ok) {
+            if (fd.kind == core::ModelKind::sherpa_runtime && models_.is_installed("sherpa-runtime")) {
+                reload_asr = true; // Re-mount existing Sherpa runtime if an upgrade download failed
+            }
+            if (pending_auto_tts_activate_ &&
+                (fd.id == "sherpa-runtime" || fd.id == pending_auto_tts_model_id_)) {
+                pending_auto_tts_activate_ = false;
+                pending_auto_tts_model_id_.clear();
+            }
+            continue;
+        }
         if (fd.kind == core::ModelKind::whisper_asr) {
             if (fd.id.starts_with("sherpa-") && !models_.is_installed("sherpa-runtime")) {
                 continue; // Wait until Sherpa-ONNX Runtime is installed before activating
@@ -252,6 +355,17 @@ void Shell::drain_finished_downloads()
             reload_asr              = true;
         } else if (fd.kind == core::ModelKind::audio_enhancer || fd.kind == core::ModelKind::sherpa_runtime) {
             reload_asr = true;
+            reload_tts = true;
+        } else if (fd.kind == core::ModelKind::tts_model) {
+            if (!pending_auto_tts_activate_) {
+                settings_.tts_sherpa_model_id = fd.id;
+                if (settings_.tts_provider == 0) {
+                    settings_.tts_provider = 4;
+                }
+                settings_.save_current_pair_profile();
+                save_cfg = true;
+            }
+            reload_tts = true;
         } else if (fd.kind == core::ModelKind::local_llm_gguf) {
             settings_.active_local_llm_id = fd.id;
             save_cfg                      = true;
@@ -261,8 +375,23 @@ void Shell::drain_finished_downloads()
             reload_asr = true;
         }
     }
+    if (pending_auto_tts_activate_ && models_.sherpa_runtime_has_tts() &&
+        (pending_auto_tts_model_id_.empty() || models_.is_tts_runnable(pending_auto_tts_model_id_))) {
+        pending_auto_tts_activate_ = false;
+        pending_auto_tts_model_id_.clear();
+        auto_sync_tts_cable_for_direction();
+        settings_.tts_provider = 4;
+        if (settings_.tts_setup_mode == 0) {
+            settings_.tts_sherpa_model_id.clear();
+        }
+        settings_.tts_voice.clear();
+        settings_.save_current_pair_profile();
+        save_cfg   = true;
+        reload_tts = true;
+    }
     if (save_cfg) { (void)settings_.save(core::paths::settings_file()); }
     if (reload_asr) { coord_.reload_asr_models(true); }
+    if (reload_tts) { coord_.sync_language_and_tts(); }
 }
 
 void Shell::init_gpu_assets(strata::d3d11_renderer& renderer)
@@ -490,16 +619,23 @@ void Shell::frame(context& ui)
             const std::string deleted_id = pending_delete_id_;
             if (coord_.delete_model_safely(deleted_id, &err)) {
                 settings_.scrub_deleted_asr_model(deleted_id);
+                settings_.scrub_deleted_tts_model(deleted_id);
                 const bool affects_asr =
                     (deleted_id == settings_.active_whisper_id) ||
                     (deleted_id == settings_.active_peer_asr_id) ||
                     (deleted_id.starts_with("llama-runtime") &&
                      (settings_.active_whisper_id.starts_with("qwen3-asr-") ||
                       settings_.effective_peer_asr_id().starts_with("qwen3-asr-")));
+                const bool affects_tts =
+                    (deleted_id == settings_.tts_sherpa_model_id) ||
+                    (deleted_id == "sherpa-runtime");
                 if (affects_asr) {
                     reconcile_asr_for_languages();
                 } else {
                     (void)settings_.save(core::paths::settings_file());
+                    if (affects_tts) {
+                        coord_.sync_language_and_tts();
+                    }
                 }
                 ui.toast("Deleted", entry ? entry->name : "Model deleted", toast_kind::info, 2.5f);
             } else {

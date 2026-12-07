@@ -444,30 +444,278 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
 
                 if (auto c = p.card("Voice Readback / TTS (Optional)", glyph::speaker)) {
                     bool commit_tts = false;
+                    if (!tts_enum_loaded_) { refresh_tts_devices(); }
+
+                    const auto&       active_tts_lang = (settings_.tts_direction == 1) ? tgt_lang : my_lang;
+                    const std::string resolved_tts_id = models_.resolve_tts_model(active_tts_lang.code, settings_.tts_sherpa_model_id);
+                    const std::string rec_tts_id      = models_.resolve_tts_model(active_tts_lang.code, {});
+                    const std::string vac_name        = audio::detect_virtual_audio_cable(tts_outputs_);
+
+                    auto draw_output_device_picker = [&](bool show_route_btn) {
+                        {
+                            auto cf = ui.with_font(fonts_.caption);
+                            ui.text_dim((settings_.tts_direction == 1 || settings_.tts_direction == 2)
+                                            ? "Virtual Mic / Playback Output Device"
+                                            : "Playback Output Device");
+                        }
+                        if (auto r = ui.row({col_weight(1.0f), col_fixed(92.0f)}, tokens::space_sm, valign::center)) {
+                            ui.set_next_item_width(-1.0f);
+                            if (ui.combo("##tts_out_dev", tts_out_idx_, item_list{tts_outputs_})) {
+                                if (tts_out_idx_ <= 0 || tts_out_idx_ >= static_cast<int>(tts_outputs_.size())) {
+                                    settings_.tts_output_device.clear();
+                                } else {
+                                    settings_.tts_output_device = tts_outputs_[static_cast<std::size_t>(tts_out_idx_)];
+                                }
+                                commit_tts = true;
+                            }
+                            ui.row_next();
+                            ui.set_next_item_align(halign::stretch);
+                            if (p.icon_btn(glyph::refresh, "Refresh", button_variant::outline)) {
+                                refresh_tts_devices();
+                            }
+                        }
+                        if (show_route_btn && (settings_.tts_direction == 1 || settings_.tts_direction == 2) &&
+                            settings_.tts_output_device.empty() && !vac_name.empty()) {
+                            if (ui.button(std::format("Route Outgoing TTS via {}", vac_name), button_variant::outline)) {
+                                settings_.tts_output_device = vac_name;
+                                for (std::size_t i = 0; i < tts_outputs_.size(); ++i) {
+                                    if (tts_outputs_[i] == vac_name) { tts_out_idx_ = static_cast<int>(i); break; }
+                                }
+                                commit_tts = true;
+                            }
+                        }
+                    };
+
+                    auto draw_sherpa_speaker_picker = [&](bool allow_manual_fallback) {
+                        if (!snap.tts_sherpa_speakers.empty()) {
+                            tts_sherpa_spk_idx_ = std::clamp(
+                                audio::parse_speaker_id_or_default(settings_.tts_voice, 0),
+                                0,
+                                static_cast<int>(snap.tts_sherpa_speakers.size()) - 1);
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Voice / Speaker Style");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            if (ui.combo("##tts_sh_spk", tts_sherpa_spk_idx_, item_list{snap.tts_sherpa_speakers})) {
+                                settings_.tts_voice = std::to_string(tts_sherpa_spk_idx_);
+                                commit_tts = true;
+                            }
+                        } else if (allow_manual_fallback) {
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Speaker ID (numeric, e.g. 0)");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            (void)ui.input_text("##tts_sh_sid", settings_.tts_voice, "0");
+                            commit_tts |= ui.item_deactivated_after_edit();
+                        }
+                    };
+
                     {
                         auto cf = ui.with_font(fonts_.caption);
-                        ui.text_dim("Voice Readback Engine");
+                        ui.text_dim("Setup Experience");
                     }
-                    ui.set_next_item_width(std::min(480.0f, ui.content_width()));
-                    if (ui.segmented("##tts_prov", {"Off", "Windows Natural", "VOICEVOX (JP)", "Kokoro / OpenAI"},
-                                     settings_.tts_provider)) {
-                        commit_tts = true;
-                        if (settings_.tts_provider != 0 && !tts_enum_loaded_) {
-                            refresh_tts_devices();
+                    ui.set_next_item_width(std::min(340.0f, ui.content_width()));
+                    if (ui.segmented("##tts_mode", {"Auto (Simple)", "Custom (Advanced)"}, settings_.tts_setup_mode)) {
+                        if (settings_.tts_setup_mode == 0) {
+                            settings_.tts_sherpa_model_id.clear();
+                            auto_sync_tts_cable_for_direction();
                         }
+                        commit_tts = true;
                     }
 
-                    if (settings_.tts_provider != 0) {
-                        if (!tts_enum_loaded_) { refresh_tts_devices(); }
+                    if (settings_.tts_setup_mode == 0) {
+                        {
+                            auto cf = ui.with_font(fonts_.caption);
+                            ui.text_wrapped_colored(
+                                pal.text_dim,
+                                "Zero-config local neural TTS (0 VRAM). Picks the best voice pack for your language pair and routes outgoing speech to your Virtual Audio Cable automatically.");
+                        }
 
                         {
                             auto cf = ui.with_font(fonts_.caption);
-                            ui.text_dim("Speak Direction");
+                            ui.text_wrapped_colored(
+                                pal.text_dim,
+                                "Speak Direction (Incoming = heard audio -> you · Outgoing = translated mic -> output)");
                         }
                         ui.set_next_item_width(std::min(360.0f, ui.content_width()));
-                        if (ui.segmented("##tts_dir", {"VRChat -> Me", "Me -> VRChat", "Both"}, settings_.tts_direction)) {
+                        if (ui.segmented("##tts_dir_simple", {"Incoming", "Outgoing", "Both"}, settings_.tts_direction)) {
+                            auto_sync_tts_cable_for_direction();
                             commit_tts = true;
                         }
+
+                        const bool rt_ok    = models_.sherpa_runtime_has_tts();
+                        const bool model_ok = !rec_tts_id.empty() && models_.is_installed(rec_tts_id);
+                        const auto dl_rt    = models_.status_for("sherpa-runtime");
+                        const auto dl_mod   = rec_tts_id.empty() ? core::ActiveDownloadSnapshot{} : models_.status_for(rec_tts_id);
+                        const bool dl_rt_busy = (dl_rt.state == core::DownloadState::downloading ||
+                                                 dl_rt.state == core::DownloadState::extracting);
+                        const bool dl_m_busy  = (dl_mod.state == core::DownloadState::downloading ||
+                                                 dl_mod.state == core::DownloadState::extracting);
+                        const bool dl_busy    = dl_rt_busy || dl_m_busy;
+
+                        const auto* rec_entry = models_.find(rec_tts_id);
+                        const std::string rec_name = rec_entry ? rec_entry->name : rec_tts_id;
+
+                        if (settings_.tts_direction == 1 || settings_.tts_direction == 2) {
+                            if (!vac_name.empty()) {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    pal.success,
+                                    std::format("Virtual Mic Ready: {} (select the matching Cable Output as your mic in your voice app or game)",
+                                                vac_name));
+                            } else {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    pal.warning,
+                                    "No Virtual Audio Cable detected. Install free VB-Cable so other voice apps or games can hear your translated outgoing speech.");
+                                if (auto h = ui.hstack("##tts_vbc_row", {.gap = tokens::space_sm, .align_y = valign::center, .wrap = true})) {
+                                    if (p.icon_btn(glyph::globe, "Get VB-Cable", button_variant::outline)) {
+                                        ::ShellExecuteW(nullptr, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL);
+                                    }
+                                    if (p.icon_btn(glyph::refresh, "Refresh Audio", button_variant::subtle)) {
+                                        refresh_tts_devices();
+                                        auto_sync_tts_cable_for_direction();
+                                    }
+                                }
+                            }
+                        }
+
+                        draw_output_device_picker(true);
+
+                        if (dl_busy) {
+                            std::uint64_t done_b  = 0;
+                            std::uint64_t total_b = 0;
+                            if (dl_rt_busy) {
+                                done_b  += dl_rt.bytes_done;
+                                total_b += (dl_rt.bytes_total > 0) ? dl_rt.bytes_total : 8500000ULL;
+                            }
+                            if (dl_m_busy) {
+                                done_b  += dl_mod.bytes_done;
+                                total_b += (dl_mod.bytes_total > 0) ? dl_mod.bytes_total : (rec_entry ? rec_entry->expected_bytes : 120000000ULL);
+                            }
+                            const float frac = (total_b > 0)
+                                ? std::clamp(static_cast<float>(done_b) / static_cast<float>(total_b), 0.0f, 1.0f)
+                                : 0.0f;
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    pal.accent_hover,
+                                    std::format("Setting up voice ({}): {:.1f} / {:.1f} MB",
+                                                rec_name,
+                                                static_cast<double>(done_b) / (1024.0 * 1024.0),
+                                                static_cast<double>(total_b) / (1024.0 * 1024.0)));
+                            }
+                            ui.progress_bar(frac);
+                            if (p.icon_btn(glyph::close, "Cancel Setup", button_variant::danger)) {
+                                if (dl_rt_busy) { models_.cancel_download("sherpa-runtime"); }
+                                if (dl_m_busy)  { models_.cancel_download(rec_tts_id); }
+                                pending_auto_tts_activate_ = false;
+                                pending_auto_tts_model_id_.clear();
+                            }
+                        } else if (!rt_ok || !model_ok) {
+                            if (auto h = ui.hstack("##tts_auto_act", {.gap = tokens::space_sm, .align_y = valign::center, .wrap = true})) {
+                                if (p.icon_btn(glyph::download, "Auto-Setup Voice", button_variant::primary)) {
+                                    start_auto_tts_setup();
+                                }
+                                if (settings_.tts_provider != 0 && ui.button("Turn Off", button_variant::subtle)) {
+                                    settings_.tts_provider = 0;
+                                    commit_tts = true;
+                                }
+                            }
+                            {
+                                std::uint64_t need_bytes = (!rt_ok ? 8551938ULL : 0ULL) +
+                                                           ((!model_ok && rec_entry) ? rec_entry->expected_bytes : 0ULL);
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    pal.text_dim,
+                                    std::format("Downloads ~{:.0f} MB ({}) for {}.",
+                                                std::max(1.0, static_cast<double>(need_bytes) / (1024.0 * 1024.0)),
+                                                rec_name, active_tts_lang.name));
+                            }
+                        } else {
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    settings_.tts_provider == 0 ? pal.text_dim : pal.success,
+                                    settings_.tts_provider == 0
+                                        ? std::format("Ready to enable: {} ({})", rec_name, active_tts_lang.name)
+                                        : std::format("Active: {} ({})", snap.tts_backend_label, active_tts_lang.name));
+                            }
+                            if (auto h = ui.hstack("##tts_auto_ready", {.gap = tokens::space_sm, .align_y = valign::center, .wrap = true})) {
+                                if (settings_.tts_provider != 4) {
+                                    if (p.icon_btn(glyph::speaker, "Enable Auto Voice", button_variant::primary)) {
+                                        settings_.tts_provider = 4;
+                                        settings_.tts_sherpa_model_id.clear();
+                                        auto_sync_tts_cable_for_direction();
+                                        commit_tts = true;
+                                    }
+                                } else if (ui.button("Turn Off", button_variant::subtle)) {
+                                    settings_.tts_provider = 0;
+                                    commit_tts = true;
+                                }
+                                if (settings_.tts_provider != 0 &&
+                                    (settings_.tts_direction == 1 || settings_.tts_direction == 2)) {
+                                    if (ui.button(settings_.tts_mic_passthrough ? "Resume TTS" : "Mic Passthrough",
+                                                  settings_.tts_mic_passthrough ? button_variant::outline : button_variant::subtle)) {
+                                        coord_.toggle_tts_passthrough();
+                                    }
+                                }
+                            }
+                        }
+
+                        if (settings_.tts_provider != 0) {
+                            if (settings_.tts_provider == 4) {
+                                draw_sherpa_speaker_picker(false);
+                            }
+                            if (ui.toggle("Wait for peer silence before speaking", settings_.tts_wait_for_peer_silence)) {
+                                commit_tts = true;
+                            }
+                            (void)ui.slider("TTS Volume", settings_.tts_volume, 0.10f, 1.0f);
+                            commit_tts |= ui.item_deactivated_after_edit();
+                            (void)ui.slider("TTS Speed", settings_.tts_speed, 0.70f, 1.50f);
+                            commit_tts |= ui.item_deactivated_after_edit();
+
+                            if (auto h = ui.hstack("##tts_btns_s", {.gap = tokens::space_sm, .align_y = valign::center, .wrap = true})) {
+                                if (ui.button("Test Voice", button_variant::outline)) {
+                                    const auto& sample_l = (settings_.tts_direction == 1) ? tgt_lang : my_lang;
+                                    coord_.test_tts(std::string{sample_l.sample_phrase}, std::string{sample_l.code});
+                                }
+                                if (ui.button("Stop TTS", button_variant::subtle)) {
+                                    coord_.stop_tts();
+                                }
+                            }
+                            if (!snap.tts_error.empty()) {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(pal.warning, snap.tts_error);
+                            }
+                        }
+                    } else {
+                        {
+                            auto cf = ui.with_font(fonts_.caption);
+                            ui.text_wrapped_colored(
+                                pal.text_dim,
+                                std::format("Voice Readback Engine (saved per pair {} <-> {})",
+                                            my_lang.short_code, tgt_lang.short_code));
+                        }
+                        ui.set_next_item_width(std::min(500.0f, ui.content_width()));
+                        if (ui.segmented("##tts_prov", {"Off", "Windows", "VOICEVOX", "OpenAI", "Sherpa"},
+                                         settings_.tts_provider)) {
+                            commit_tts = true;
+                        }
+
+                        if (settings_.tts_provider != 0) {
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_wrapped_colored(
+                                    pal.text_dim,
+                                    "Speak Direction (Incoming = heard audio -> you · Outgoing = translated mic -> output)");
+                            }
+                            ui.set_next_item_width(std::min(360.0f, ui.content_width()));
+                            if (ui.segmented("##tts_dir", {"Incoming", "Outgoing", "Both"}, settings_.tts_direction)) {
+                                commit_tts = true;
+                            }
 
                         if (settings_.tts_provider == 1) {
                             {
@@ -490,6 +738,25 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                                 ui.set_next_item_align(halign::stretch);
                                 if (ui.button("Refresh Voices", button_variant::outline)) {
                                     refresh_tts_devices();
+                                }
+                            }
+                            if (tts_voice_idx_ == 0) {
+                                std::string missing_langs;
+                                const auto  check_lang = [&](const core::LanguageSpec& ls) {
+                                    if (!audio::windows_tts_has_language(tts_voices_, ls.code)) {
+                                        if (!missing_langs.empty()) { missing_langs += ", "; }
+                                        missing_langs += std::format("{} ({})", ls.name, ls.short_code);
+                                    }
+                                };
+                                if (settings_.tts_direction == 0 || settings_.tts_direction == 2) { check_lang(my_lang); }
+                                if (settings_.tts_direction == 1 || settings_.tts_direction == 2) { check_lang(tgt_lang); }
+                                if (!missing_langs.empty()) {
+                                    auto cf = ui.with_font(fonts_.caption);
+                                    ui.text_wrapped_colored(
+                                        pal.warning,
+                                        std::format("No Windows voice installed for {}. Install its Speech pack in "
+                                                    "Windows Settings -> Time & language -> Language, or use Kokoro / OpenAI.",
+                                                    missing_langs));
                                 }
                             }
                         } else if (settings_.tts_provider == 2) {
@@ -552,22 +819,140 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                                 }
                                 if (ui.button("af_heart", button_variant::subtle)) { settings_.tts_voice = "af_heart"; commit_tts = true; }
                                 if (ui.button("jf_alpha", button_variant::subtle)) { settings_.tts_voice = "jf_alpha"; commit_tts = true; }
+                                if (ui.button("zf_xiaobei", button_variant::subtle)) { settings_.tts_voice = "zf_xiaobei"; commit_tts = true; }
                                 if (ui.button("bf_emma", button_variant::subtle)) { settings_.tts_voice = "bf_emma"; commit_tts = true; }
+                            }
+                        } else if (settings_.tts_provider == 4) {
+                            std::vector<std::string> tts_ids{""};
+                            std::vector<std::string> tts_names{"Auto (Match Language)"};
+                            int                      sel_mod = 0;
+                            for (const auto& me : models_.catalog()) {
+                                if (me.kind != core::ModelKind::tts_model || !models_.is_installed(me.id)) { continue; }
+                                if (me.id == settings_.tts_sherpa_model_id) {
+                                    sel_mod = static_cast<int>(tts_ids.size());
+                                }
+                                tts_ids.push_back(me.id);
+                                tts_names.push_back(me.name);
+                            }
+
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Local Sherpa-ONNX Voice Model");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            if (ui.combo("##tts_sh_mod", sel_mod, item_list{tts_names})) {
+                                settings_.tts_sherpa_model_id =
+                                    (sel_mod > 0 && sel_mod < static_cast<int>(tts_ids.size()))
+                                        ? tts_ids[static_cast<std::size_t>(sel_mod)]
+                                        : std::string{};
+                                settings_.tts_voice.clear();
+                                commit_tts = true;
+                            }
+
+                            if (!models_.sherpa_runtime_has_tts() || tts_ids.size() <= 1) {
+                                {
+                                    auto cf = ui.with_font(fonts_.caption);
+                                    ui.text_wrapped_colored(
+                                        pal.warning,
+                                        !models_.sherpa_runtime_has_tts()
+                                            ? "Full Sherpa-ONNX Audio Runtime (without -no-tts) is required. Upgrade in Models or use Auto-Setup."
+                                            : "No local Sherpa TTS model downloaded yet. Install one in Models -> Section 4.");
+                                }
+                                if (p.icon_btn(glyph::models, "Open Models Tab", button_variant::outline)) {
+                                    tab_ = NavTab::models;
+                                }
+                            } else {
+                                draw_sherpa_speaker_picker(true);
+
+                                const auto fam = audio::classify_sherpa_tts_id(resolved_tts_id);
+                                (void)ui.slider("Sherpa TTS CPU Threads", settings_.tts_sherpa_threads, 1, 8);
+                                commit_tts |= ui.item_deactivated_after_edit();
+                                if (fam == audio::SherpaTtsFamily::supertonic || fam == audio::SherpaTtsFamily::zipvoice ||
+                                    fam == audio::SherpaTtsFamily::unknown) {
+                                    (void)ui.slider("Supertonic / Flow Denoise Steps", settings_.tts_sherpa_steps, 2, 16);
+                                    commit_tts |= ui.item_deactivated_after_edit();
+                                }
+                                (void)ui.slider("Sentence Silence Scale", settings_.tts_sherpa_silence_scale, 0.05f, 0.60f);
+                                commit_tts |= ui.item_deactivated_after_edit();
+
+                                if (fam == audio::SherpaTtsFamily::pocket || fam == audio::SherpaTtsFamily::zipvoice) {
+                                    {
+                                        auto cf = ui.with_font(fonts_.caption);
+                                        ui.text_dim("Reference Audio WAV Path (optional 3-10s clean voice sample)");
+                                    }
+                                    ui.set_next_item_width(-1.0f);
+                                    (void)ui.input_text("##tts_ref_wav", settings_.tts_ref_audio_path, "C:\\path\\to\\voice_sample.wav");
+                                    commit_tts |= ui.item_deactivated_after_edit();
+                                    {
+                                        auto cf = ui.with_font(fonts_.caption);
+                                        ui.text_dim("Reference Audio Transcript (needed for ZipVoice)");
+                                    }
+                                    ui.set_next_item_width(-1.0f);
+                                    (void)ui.input_text("##tts_ref_txt", settings_.tts_ref_text, "Exact words spoken inside WAV");
+                                    commit_tts |= ui.item_deactivated_after_edit();
+                                }
                             }
                         }
 
-                        {
-                            auto cf = ui.with_font(fonts_.caption);
-                            ui.text_dim("Playback Output Device");
-                        }
-                        ui.set_next_item_width(-1.0f);
-                        if (ui.combo("##tts_out_dev", tts_out_idx_, item_list{tts_outputs_})) {
-                            if (tts_out_idx_ <= 0 || tts_out_idx_ >= static_cast<int>(tts_outputs_.size())) {
-                                settings_.tts_output_device.clear();
-                            } else {
-                                settings_.tts_output_device = tts_outputs_[static_cast<std::size_t>(tts_out_idx_)];
+                        if ((settings_.tts_provider == 2 || settings_.tts_provider == 3) &&
+                            ui.collapsing_header("Managed Local GPU Sidecar (Optional · Auto-Launch & VRAM Unload)")) {
+                            if (ui.toggle("Auto-launch & manage external TTS server", settings_.tts_sidecar_enabled)) {
+                                commit_tts = true;
                             }
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Sidecar Executable / Python Path");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            (void)ui.input_text("##tts_sc_exe", settings_.tts_sidecar_exe, "C:\\path\\to\\python.exe or engine.exe");
+                            commit_tts |= ui.item_deactivated_after_edit();
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Command Arguments");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            (void)ui.input_text("##tts_sc_arg", settings_.tts_sidecar_args, "-m uvicorn api:app --port 8880");
+                            commit_tts |= ui.item_deactivated_after_edit();
+                            {
+                                auto cf = ui.with_font(fonts_.caption);
+                                ui.text_dim("Health Check URL (empty = auto)");
+                            }
+                            ui.set_next_item_width(-1.0f);
+                            (void)ui.input_text("##tts_sc_hlth", settings_.tts_sidecar_health_url, "http://127.0.0.1:8880/health");
+                            commit_tts |= ui.item_deactivated_after_edit();
+                            (void)ui.slider("Auto-Unload Idle Sidecar (min · 0 = Never)", settings_.tts_sidecar_idle_unload_min, 0, 30);
+                            commit_tts |= ui.item_deactivated_after_edit();
+
+                            if (auto h = ui.hstack("##tts_sc_bar", {.gap = tokens::space_sm, .align_y = valign::center, .wrap = true})) {
+                                {
+                                    auto cf = ui.with_font(fonts_.caption);
+                                    ui.text_colored(snap.tts_sidecar_running ? pal.success : pal.text_dim,
+                                                    snap.tts_sidecar_running ? "Sidecar Status: Running" : "Sidecar Status: Standby");
+                                }
+                                if (snap.tts_sidecar_running && ui.button("Stop Sidecar", button_variant::subtle)) {
+                                    coord_.stop_tts_sidecar();
+                                }
+                            }
+                        }
+
+                        draw_output_device_picker(true);
+
+                        if (ui.toggle("Wait for peer silence before speaking", settings_.tts_wait_for_peer_silence)) {
                             commit_tts = true;
+                        }
+                        if (settings_.tts_direction == 1 || settings_.tts_direction == 2) {
+                            if (ui.toggle("Mic Passthrough (pause outgoing TTS temporarily)", settings_.tts_mic_passthrough)) {
+                                commit_tts = true;
+                            }
+                            if (ui.toggle("Enable global hotkey to toggle Mic Passthrough", settings_.tts_passthrough_hotkey_enabled)) {
+                                commit_tts = true;
+                            }
+                            if (settings_.tts_passthrough_hotkey_enabled) {
+                                ui.set_next_item_width(std::min(380.0f, ui.content_width()));
+                                if (ui.hotkey_chord("Passthrough Toggle Key", settings_.tts_passthrough_chord)) {
+                                    commit_tts = true;
+                                }
+                            }
                         }
 
                         (void)ui.slider("TTS Volume", settings_.tts_volume, 0.10f, 1.0f);
@@ -589,10 +974,12 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                             ui.text_wrapped_colored(pal.warning, snap.tts_error);
                         }
                     }
+                    }
 
                     if (commit_tts) {
+                        settings_.save_current_pair_profile();
                         (void)settings_.save(core::paths::settings_file());
-                        coord_.apply_audio_and_osc_settings();
+                        coord_.sync_language_and_tts();
                     }
                 }
 

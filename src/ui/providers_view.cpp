@@ -272,7 +272,7 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                     ui.text_dim("Model");
                 }
                 ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##oc_model", env_opencode_model_, "deepseek-v4.1-flash");
+                (void)ui.input_text("##oc_model", env_opencode_model_, "qwen3.8-flash");
             }
             const auto oc_models = coord_.opencode_models_snapshot();
             if (auto h = ui.hstack("##oc_presets", {.gap = tokens::space_xs, .align_y = valign::center, .wrap = true})) {
@@ -280,9 +280,10 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_dim("Models:");
                 }
-                if (ui.button("deepseek-v4.1-flash", button_variant::subtle)) { env_opencode_model_ = "deepseek-v4.1-flash"; }
+                if (ui.button("qwen3.8-flash", button_variant::subtle)) { env_opencode_model_ = "qwen3.8-flash"; }
+                if (ui.button("claude-haiku-5-5", button_variant::subtle)) { env_opencode_model_ = "claude-haiku-5-5"; }
                 if (ui.button("glm-5.3-flash", button_variant::subtle)) { env_opencode_model_ = "glm-5.3-flash"; }
-                if (ui.button("minimax-m2.5", button_variant::subtle)) { env_opencode_model_ = "minimax-m2.5"; }
+                if (ui.button("deepseek-v4.1-flash", button_variant::subtle)) { env_opencode_model_ = "deepseek-v4.1-flash"; }
                 {
                     auto d = ui.disabled_if(oc_models.loading);
                     if (ui.button(oc_models.loading ? "Loading..." : "Refresh Models", button_variant::outline)) {

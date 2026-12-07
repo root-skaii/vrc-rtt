@@ -29,6 +29,7 @@ Open **Engines** (`Ctrl+2`) to choose *what* translates your text from one langu
 
 3. **OpenCode Go**
    - Cloud AI service (uses no local GPU memory) with built-in model presets you can pick with one click.
+   - **Recommended model:** `qwen3.8-flash` (default - `~1.3 s` early `T:` latency, 100% glossary adherence, **3× faster** than `deepseek-v4.1-flash` which averages `4.7 s`). `claude-haiku-5-5` is also available for ultra-fast European/English pairs.
 
 4. **Local Offline Translator (GGUF via `llama-server`)**
    - Translates completely on your own PC-works even without internet and has no per-message cost.

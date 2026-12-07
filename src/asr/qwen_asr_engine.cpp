@@ -206,19 +206,19 @@ std::string_view qwen_script_grammar(std::string_view iso_code) noexcept
     if (iso_code == "ru") {
         // Strict Cyrillic + digits + punctuation: prevents Qwen3-ASR from outputting Latin/Portuguese/CJK
         // on short or slurred Russian words ("Чел" -> "Chell" / "céu" / "唉", "Да" -> "da").
-        return R"(root ::= [а-яА-ЯёЁ0-9 .,!?…\u2014–«»\-:;'"()/%+]*)" ;
+        return R"(root ::= [а-яА-ЯёЁ0-9 .,!?…\u2014–«»\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
     }
     if (iso_code == "ja") {
-        return R"(root ::= [\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF01-\uFF5Ea-zA-Z0-9 .,!?…\u2014–\-:;'"()/%+]*)" ;
+        return R"(root ::= [\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF01-\uFF5Ea-zA-Z0-9 .,!?…\u2014–\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
     }
     if (iso_code == "zh" || iso_code == "zh-tw") {
-        return R"(root ::= [\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF01-\uFF5Ea-zA-Z0-9 .,!?…\u2014–\-:;'"()/%+]*)" ;
+        return R"(root ::= [\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF01-\uFF5Ea-zA-Z0-9 .,!?…\u2014–\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
     }
     if (iso_code == "ko") {
-        return R"(root ::= [\uAC00-\uD7A3\u3130-\u318Fa-zA-Z0-9 .,!?…\u2014–\-:;'"()/%+]*)" ;
+        return R"(root ::= [\uAC00-\uD7A3\u3130-\u318Fa-zA-Z0-9 .,!?…\u2014–\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
     }
     if (iso_code == "en") {
-        return R"(root ::= [a-zA-Z0-9 .,!?…\u2014–\-:;'"()/%+]*)" ;
+        return R"(root ::= [a-zA-Z0-9 .,!?…\u2014–\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
     }
     if (iso_code == "el") {
         return R"(root ::= [\u0370-\u03FF\u1F00-\u1FFF0-9 .,!?…\u2014–«»\-:;'"()/%+]*)" ;
@@ -234,7 +234,7 @@ std::string_view qwen_script_grammar(std::string_view iso_code) noexcept
     }
     // Latin-script languages (de, fr, es, pt, it, pl, tr, vi, id, tl, nl, sv, fi, da, cs, hu, ro):
     // permit Latin + accented Latin + Vietnamese while blocking Cyrillic/CJK/Thai/Arabic jumps.
-    return R"(root ::= [a-zA-Z\u00C0-\u024F\u1E00-\u1EFF0-9 .,!?…\u2014–«»\-:;'"()/%+]*)" ;
+    return R"(root ::= [a-zA-Z\u00C0-\u024F\u1E00-\u1EFF0-9 .,!?…\u2014–«»\u2018\u2019\u201C\u201D\-:;'"()/%+]*)" ;
 }
 
 bool parse_qwen_chat_completion(std::string_view json_body,

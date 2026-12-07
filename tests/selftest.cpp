@@ -447,14 +447,17 @@ void test_env_mask_and_models()
     CHECK(def.chatbox_format == vrctt::core::ChatboxFormat::ja_only);
 
     vrctt::core::ModelManager mm;
-    CHECK(mm.find("kotoba-whisper-v2.0-q5_0") != nullptr);
-    CHECK(mm.find("kotoba-whisper-v2.0-q5_0")->supports_language("ja"));
-    CHECK(!mm.find("kotoba-whisper-v2.0-q5_0")->supports_language("ru"));
+    CHECK(mm.find("kotoba-whisper-v2.0-q5_0") == nullptr);
+    CHECK(mm.find("kotoba-whisper-v2.0-f16") == nullptr);
     CHECK(mm.find("whisper-turbo-ru-q8_0") != nullptr);
     CHECK(mm.find("whisper-turbo-ru-q8_0")->supports_language("ru"));
     CHECK(!mm.find("whisper-turbo-ru-q8_0")->supports_language("ja"));
     CHECK(mm.find("whisper-large-v3-ru-q5_0") != nullptr);
     CHECK(mm.find("whisper-large-v3-ru-q5_0")->supports_language("ru"));
+    CHECK(mm.find("sherpa-moonshine-ko") != nullptr);
+    CHECK(mm.find("sherpa-moonshine-ko")->supports_language("ko"));
+    CHECK(mm.find("sherpa-moonshine-zh") != nullptr);
+    CHECK(mm.find("sherpa-moonshine-zh")->supports_language("zh"));
     CHECK(mm.find("qwen3-asr-0.6b-q8") != nullptr);
     CHECK(mm.find("qwen3-asr-0.6b-q8")->supports_language("ja"));
     CHECK(mm.find("qwen3-asr-0.6b-q8")->supports_language("ru"));
@@ -549,11 +552,44 @@ void test_env_mask_and_models()
     CHECK(mm.find("plamo-3-translate-0.8b-q4") != nullptr);
     CHECK(mm.find("plamo-3-translate-2b-q4") != nullptr);
     CHECK(mm.find("plamo-3-translate-8b-q4") != nullptr);
-    CHECK(mm.find("hymt-1.8b-q4") != nullptr);
-    CHECK(mm.find("translategemma-4b-q4") != nullptr);
-    CHECK(mm.find("qwen3-4b-instruct-q4") != nullptr);
-    CHECK(mm.find("hymt-7b-q4") != nullptr);
+    CHECK(mm.find("hymt3-1.8b-q4") != nullptr);
+    CHECK(mm.find("gemma-4-e2b-it-q4") != nullptr);
+    CHECK(mm.find("qwen3.5-4b-q4") != nullptr);
+    CHECK(mm.find("hymt3-7b-q4") != nullptr);
     CHECK(mm.find("llama-runtime-cuda") != nullptr);
+    // Removed bad / broken / superseded models must never reappear in the catalog.
+    CHECK(mm.find("whisper-tiny-q5_1") == nullptr);
+    CHECK(mm.find("whisper-base-q5_1") == nullptr);
+    CHECK(mm.find("sherpa-gigaam-v3-ru") == nullptr);
+    CHECK(mm.find("translategemma-4b-q4") == nullptr);
+    CHECK(mm.find("translategemma-12b-q4") == nullptr);
+    CHECK(mm.find("seed-x-ppo-7b-q4") == nullptr);
+    CHECK(mm.find("tower-plus-9b-q4") == nullptr);
+    CHECK(mm.find("hymt-1.8b-q4") == nullptr);
+    CHECK(mm.find("hymt-7b-q4") == nullptr);
+    CHECK(mm.find("tts-vits-zh-aishell3") == nullptr);
+    CHECK(mm.find("tts-pocket-en-int8") == nullptr);
+    CHECK(mm.find("tts-zipvoice-zh-en-int8") == nullptr);
+    CHECK(mm.find("tts-piper-zh-xiaoya-int8") == nullptr);
+
+    // Regression tests: Cyrillic T:/C: homoglyphs & HY-MT3 source_lang_override
+    {
+        const auto p_cyr = vrctt::translate::parse_translation_output("Т: Привет!\nС: privet | hello");
+        CHECK(p_cyr.translation == "Привет!");
+        CHECK(p_cyr.reading_or_check == "privet | hello");
+        const auto p_fw = vrctt::translate::parse_translation_output("T：こんにちは\nC：konnichiwa");
+        CHECK(p_fw.translation == "こんにちは");
+        CHECK(p_fw.reading_or_check == "konnichiwa");
+
+        vrctt::core::Settings hm_s;
+        hm_s.my_language     = "ru";
+        hm_s.target_language = "ja";
+        vrctt::core::Glossary hm_g;
+        const auto hm_ov = vrctt::translate::build_hymt15_messages(
+            {vrctt::core::UtteranceDirection::incoming, "你好", {}, "zh"}, hm_s, hm_g);
+        const std::string hm_ov_txt{(*hm_ov.as_array())[0].find("content")->as_string()};
+        CHECK(hm_ov_txt.find("将以下文本翻译为俄语") != std::string::npos);
+    }
     CHECK(mm.status_for("silero-vad-v6").state == vrctt::core::DownloadState::idle);
     CHECK(mm.active_downloads().empty());
 
@@ -955,8 +991,8 @@ void test_providers_and_presets()
         CHECK(s2t_cnt >= 18);
         CHECK(llm_cnt >= 14);
         CHECK(mm.find("qwen3.5-4b-q4") != nullptr);
-        CHECK(mm.find("tower-plus-9b-q4") != nullptr);
-        CHECK(mm.find("seed-x-ppo-7b-q4") != nullptr);
+        CHECK(mm.find("gemma-4-e4b-it-q4") != nullptr);
+        CHECK(mm.find("hymt3-7b-q4") != nullptr);
         CHECK(mm.find("whisper-medium-en-q5_0") != nullptr);
         CHECK(mm.find("whisper-turbo-de-q5_0") != nullptr);
     }
@@ -1185,38 +1221,145 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(vvq.ends_with("&speaker=3"));
         CHECK(audio::build_voicevox_synth_url("http://127.0.0.1:50021/", "8") ==
               "http://127.0.0.1:50021/synthesis?speaker=8");
+
+        // Windows voice matching: missing language returns empty (never falls back to unrelated default voice)
+        const std::vector<audio::TtsVoiceInfo> win_voices{
+            {"tok_en", "Microsoft David", "409", true},
+            {"tok_ja", "Microsoft Ayumi", "411", true},
+            {"tok_ru", "Microsoft Irina", "419", true},
+        };
+        CHECK(audio::windows_tts_has_language(win_voices, "ru"));
+        CHECK(audio::windows_tts_has_language(win_voices, "ja"));
+        CHECK(!audio::windows_tts_has_language(win_voices, "zh"));
+        CHECK(audio::select_windows_tts_voice(win_voices, "", "zh").empty());
+        CHECK(audio::select_windows_tts_voice(win_voices, "", "ja") == "tok_ja");
+        CHECK(audio::select_windows_tts_voice(win_voices, "af_heart", "ru") == "tok_ru");
+        CHECK(audio::select_windows_tts_voice(win_voices, "Microsoft David", "ja") == "tok_en");
+
+        // Exact sub-locale preferred first, primary language fallback second (zh 804 vs zh-tw 404)
+        const std::vector<audio::TtsVoiceInfo> zh_voices{
+            {"tok_tw", "Microsoft Hanhan", "404", true},
+            {"tok_cn", "Microsoft Huihui", "804", true},
+        };
+        CHECK(audio::windows_tts_has_language(zh_voices, "zh"));
+        CHECK(audio::windows_tts_has_language(zh_voices, "zh-tw"));
+        CHECK(audio::select_windows_tts_voice(zh_voices, "", "zh") == "tok_cn");
+        CHECK(audio::select_windows_tts_voice(zh_voices, "", "zh-tw") == "tok_tw");
+        const std::vector<audio::TtsVoiceInfo> hk_only{{"tok_hk", "Microsoft Tracy", "C04", true}};
+        CHECK(audio::windows_tts_has_language(hk_only, "zh"));
+        CHECK(audio::select_windows_tts_voice(hk_only, "", "zh") == "tok_hk");
+
+        // Virtual Audio Cable detection & speaker ID / sidecar health URL helpers
+        const std::vector<std::string> with_vbc{"Speakers (Realtek)", "CABLE Input (VB-Audio Virtual Cable)", "Headset"};
+        CHECK(audio::detect_virtual_audio_cable(with_vbc) == "CABLE Input (VB-Audio Virtual Cable)");
+        const std::vector<std::string> with_vac{"Speakers (Realtek)", "Line 1 (Virtual Audio Cable)"};
+        CHECK(audio::detect_virtual_audio_cable(with_vac) == "Line 1 (Virtual Audio Cable)");
+        const std::vector<std::string> no_cable{"System Default Audio Output", "Speakers (Realtek)"};
+        CHECK(audio::detect_virtual_audio_cable(no_cable).empty());
+
+        CHECK(audio::parse_speaker_id_or_default("0", 5) == 0);
+        CHECK(audio::parse_speaker_id_or_default("12: zm_1 (ZH Male)", 0) == 12);
+        CHECK(audio::parse_speaker_id_or_default("af_heart", 3) == 3);
+        CHECK(audio::parse_speaker_id_or_default("", 2) == 2);
+
+        CHECK(audio::build_tts_health_url("http://127.0.0.1:50021/", 2) == "http://127.0.0.1:50021/version");
+        CHECK(audio::build_tts_health_url("http://127.0.0.1:8880/v1/audio/speech", 3) ==
+              "http://127.0.0.1:8880/v1/models");
+        CHECK(audio::build_tts_health_url("http://127.0.0.1:9090", 3) == "http://127.0.0.1:9090/health");
+
+        // Sherpa-ONNX TTS model classification, Supertonic language normalization & voice labels
+        CHECK(audio::classify_sherpa_tts_id("tts-supertonic-3-int8") == audio::SherpaTtsFamily::supertonic);
+        CHECK(audio::classify_sherpa_tts_id("tts-kokoro-v1_1-zh-en") == audio::SherpaTtsFamily::kokoro);
+        CHECK(audio::classify_sherpa_tts_id("tts-piper-zh-xiaoya") == audio::SherpaTtsFamily::vits);
+        CHECK(audio::classify_sherpa_tts_id("tts-mms-th") == audio::SherpaTtsFamily::vits);
+        CHECK(audio::classify_sherpa_tts_id("tts-pocket-en-int8") == audio::SherpaTtsFamily::pocket);
+        CHECK(audio::classify_sherpa_tts_id("tts-zipvoice-zh-en-int8") == audio::SherpaTtsFamily::zipvoice);
+        CHECK(audio::classify_sherpa_tts_id("unknown-id") == audio::SherpaTtsFamily::unknown);
+
+        CHECK(audio::normalize_supertonic_lang("ru") == "ru");
+        CHECK(audio::normalize_supertonic_lang("ja") == "ja");
+        CHECK(audio::normalize_supertonic_lang("zh").empty());
+
+        const auto st_labels = audio::build_sherpa_tts_voice_labels(audio::SherpaTtsFamily::supertonic, 10);
+        CHECK(st_labels.size() == 10 && st_labels[0].starts_with("0: F1"));
+        const auto kk_labels = audio::build_sherpa_tts_voice_labels(audio::SherpaTtsFamily::kokoro, 103);
+        CHECK(kk_labels.size() == 103 && kk_labels[0].starts_with("0: af_maple") && kk_labels[3].starts_with("3: zf_1"));
+        const auto kk10_labels = audio::build_sherpa_tts_voice_labels(audio::SherpaTtsFamily::kokoro, 53);
+        CHECK(kk10_labels.size() == 53 && kk10_labels[3].starts_with("3: af_heart") && kk10_labels[37].starts_with("37: jf_alpha"));
+
+        // Local TTS catalog resolution for ZH, RU, JA, EN, and zh-tw fallback
+        {
+            core::ModelManager tmm;
+            const auto&        tcat      = tmm.catalog();
+            auto               none_tts  = [](std::string_view) { return false; };
+            CHECK(core::resolve_tts_model_for_language(tcat, "zh", "", none_tts) == "tts-piper-zh-xiaoya");
+            CHECK(core::resolve_tts_model_for_language(tcat, "zh-tw", "", none_tts) == "tts-piper-zh-xiaoya");
+            CHECK(core::resolve_tts_model_for_language(tcat, "ru", "", none_tts) == "tts-supertonic-3-int8");
+            CHECK(core::resolve_tts_model_for_language(tcat, "ja", "", none_tts) == "tts-supertonic-3-int8");
+            CHECK(core::resolve_tts_model_for_language(tcat, "th", "", none_tts) == "tts-mms-th");
+            CHECK(tmm.find("tts-mms-th") != nullptr && tmm.find("tts-mms-th")->supports_language("th"));
+            CHECK(tmm.find("tts-kokoro-v1_1-zh-en") != nullptr);
+            CHECK(tmm.find("tts-piper-zh-chaowen") != nullptr);
+            CHECK(tmm.find("tts-piper-zh-xiaoya")->filename.find("-fp16") == std::string::npos);
+            CHECK(tmm.find("tts-piper-en-lessac") == nullptr); // espeak-ng removed in sherpa-onnx >= v2.0.0
+
+            auto kokoro_fp32_only = [](std::string_view id) { return id == "tts-kokoro-v1_1-zh-en"; };
+            CHECK(core::resolve_tts_model_for_language(tcat, "zh", "", kokoro_fp32_only) == "tts-kokoro-v1_1-zh-en");
+            // Explicitly preferred model when runnable wins; when incompatible falls back to compatible runnable.
+            CHECK(core::resolve_tts_model_for_language(tcat, "ru", "tts-kokoro-v1_1-zh-en", kokoro_fp32_only) ==
+                  "tts-supertonic-3-int8");
+        }
     }
 
-    // 4. Per-Language-Pair Profiles + new settings round-trip
+    // 4. Per-Language-Pair Profiles + Phase 1-3 TTS settings round-trip
     {
         core::Settings s;
-        s.my_language            = "ru";
-        s.target_language        = "ja";
-        s.tone                   = core::TonePreset::polite;
-        s.chatbox_format         = core::ChatboxFormat::bilingual;
-        s.show_back_check        = true;
-        s.active_whisper_id      = "whisper-turbo-ru-q8_0";
-        s.active_peer_asr_id     = "kotoba-whisper-v2.0-q5_0";
-        s.tts_voice              = "3";
+        s.tts_setup_mode                 = 1;
+        s.my_language                    = "ru";
+        s.target_language                = "ja";
+        s.tone                           = core::TonePreset::polite;
+        s.chatbox_format                 = core::ChatboxFormat::bilingual;
+        s.show_back_check                = true;
+        s.active_whisper_id              = "whisper-turbo-ru-q8_0";
+        s.active_peer_asr_id             = "kotoba-whisper-v2.0-q5_0";
+        s.tts_voice                      = "3";
+        s.tts_provider                   = 4;
+        s.tts_sherpa_model_id            = "tts-supertonic-3-int8";
         s.save_current_pair_profile();
 
-        s.my_language            = "ru";
-        s.target_language        = "en";
-        s.tone                   = core::TonePreset::casual;
-        s.chatbox_format         = core::ChatboxFormat::target_only;
-        s.show_back_check        = false;
-        s.active_whisper_id      = "whisper-large-v3-turbo-q8_0";
+        s.my_language                    = "ru";
+        s.target_language                = "zh";
+        s.tone                           = core::TonePreset::casual;
+        s.chatbox_format                 = core::ChatboxFormat::target_only;
+        s.show_back_check                = false;
+        s.active_whisper_id              = "whisper-large-v3-turbo-q8_0";
         s.active_peer_asr_id.clear();
-        s.tts_voice              = "af_heart";
+        s.tts_voice                      = "12";
+        s.tts_provider                   = 4;
+        s.tts_sherpa_model_id            = "tts-kokoro-v1_1-zh-en";
         s.save_current_pair_profile();
 
-        s.mic_noise_suppression  = 3;
-        s.peer_noise_suppression = 1;
-        s.osc_query_enabled      = false;
-        s.tts_provider           = 3;
-        s.tts_direction          = 2;
-        s.tts_volume             = 0.65f;
-        s.tts_speed              = 1.25f;
+        s.mic_noise_suppression          = 3;
+        s.peer_noise_suppression         = 1;
+        s.osc_query_enabled              = false;
+        s.tts_provider                   = 3;
+        s.tts_direction                  = 2;
+        s.tts_volume                     = 0.65f;
+        s.tts_speed                      = 1.25f;
+        s.tts_sherpa_threads             = 4;
+        s.tts_sherpa_steps               = 8;
+        s.tts_sherpa_silence_scale       = 0.35f;
+        s.tts_ref_audio_path             = "C:\\refs\\sample.wav";
+        s.tts_ref_text                   = "hello test";
+        s.tts_wait_for_peer_silence      = false;
+        s.tts_mic_passthrough            = true;
+        s.tts_passthrough_hotkey_enabled = true;
+        s.tts_passthrough_chord          = strata::key_chord{strata::key::f8, true, false, false};
+        s.tts_sidecar_enabled            = true;
+        s.tts_sidecar_exe                = "C:\\tts\\server.exe";
+        s.tts_sidecar_args               = "--port 8880";
+        s.tts_sidecar_health_url         = "http://127.0.0.1:8880/health";
+        s.tts_sidecar_idle_unload_min    = 7;
 
         const auto tmp_cfg = (std::filesystem::temp_directory_path() / "vrc_rtt_selftest_v2.ini").string();
         CHECK(s.save(tmp_cfg));
@@ -1229,10 +1372,25 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(loaded.mic_noise_suppression == 3);
         CHECK(loaded.peer_noise_suppression == 1);
         CHECK(loaded.osc_query_enabled == false);
+        CHECK(loaded.tts_setup_mode == 1);
         CHECK(loaded.tts_provider == 3);
         CHECK(loaded.tts_direction == 2);
         CHECK(std::abs(loaded.tts_volume - 0.65f) < 0.01f);
         CHECK(std::abs(loaded.tts_speed - 1.25f) < 0.01f);
+        CHECK(loaded.tts_sherpa_threads == 4);
+        CHECK(loaded.tts_sherpa_steps == 8);
+        CHECK(std::abs(loaded.tts_sherpa_silence_scale - 0.35f) < 0.01f);
+        CHECK(loaded.tts_ref_audio_path == "C:\\refs\\sample.wav");
+        CHECK(loaded.tts_ref_text == "hello test");
+        CHECK(loaded.tts_wait_for_peer_silence == false);
+        CHECK(loaded.tts_mic_passthrough == true);
+        CHECK(loaded.tts_passthrough_hotkey_enabled == true);
+        CHECK(loaded.tts_passthrough_chord.key == strata::key::f8 && loaded.tts_passthrough_chord.ctrl);
+        CHECK(loaded.tts_sidecar_enabled == true);
+        CHECK(loaded.tts_sidecar_exe == "C:\\tts\\server.exe");
+        CHECK(loaded.tts_sidecar_args == "--port 8880");
+        CHECK(loaded.tts_sidecar_health_url == "http://127.0.0.1:8880/health");
+        CHECK(loaded.tts_sidecar_idle_unload_min == 7);
         CHECK(loaded.pair_profiles.size() == 2);
 
         CHECK(loaded.apply_pair_profile("ru", "ja"));
@@ -1241,18 +1399,46 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(loaded.show_back_check == true);
         CHECK(loaded.active_peer_asr_id == "kotoba-whisper-v2.0-q5_0");
         CHECK(loaded.tts_voice == "3");
+        CHECK(loaded.tts_provider == 4);
+        CHECK(loaded.tts_sherpa_model_id == "tts-supertonic-3-int8");
 
-        CHECK(loaded.apply_pair_profile("ru", "en"));
+        CHECK(loaded.apply_pair_profile("ru", "zh"));
         CHECK(loaded.tone == core::TonePreset::casual);
         CHECK(loaded.chatbox_format == core::ChatboxFormat::target_only);
         CHECK(loaded.show_back_check == false);
         CHECK(loaded.active_peer_asr_id.empty());
-        CHECK(loaded.tts_voice == "af_heart");
+        CHECK(loaded.tts_voice == "12");
+        CHECK(loaded.tts_provider == 4);
+        CHECK(loaded.tts_sherpa_model_id == "tts-kokoro-v1_1-zh-en");
 
-        // Deleting a model scrubs stale references from all saved pair profiles
+        // Deleting a model scrubs stale references from all saved pair profiles (ASR + TTS)
         loaded.scrub_deleted_asr_model("kotoba-whisper-v2.0-q5_0");
+        loaded.scrub_deleted_tts_model("tts-kokoro-v1_1-zh-en");
         CHECK(loaded.apply_pair_profile("ru", "ja"));
         CHECK(loaded.active_peer_asr_id.empty());
+        CHECK(loaded.tts_sherpa_model_id == "tts-supertonic-3-int8");
+        CHECK(loaded.apply_pair_profile("ru", "zh"));
+        CHECK(loaded.tts_sherpa_model_id.empty());
+
+        // Legacy 7-field pair_profiles line backwards-compatibility check
+        const auto legacy_cfg = (std::filesystem::temp_directory_path() / "vrc_rtt_legacy_pair.ini").string();
+        {
+            std::ofstream lf(legacy_cfg, std::ios::binary | std::ios::trunc);
+            lf << "[pair_profiles]\n";
+            lf << "count=1\n";
+            lf << "p0=ru:en|1|0|1|whisper-large-v3-turbo-q8_0||af_heart\n";
+        }
+        core::Settings leg;
+        leg.tts_setup_mode = 1;
+        leg.tts_provider   = 2;
+        CHECK(leg.load(legacy_cfg));
+        std::filesystem::remove(legacy_cfg, ec);
+        CHECK(leg.pair_profiles.size() == 1);
+        if (leg.pair_profiles.size() == 1) {
+            CHECK(leg.pair_profiles[0].tts_voice == "af_heart");
+            CHECK(leg.pair_profiles[0].tts_provider == -1);
+            CHECK(leg.pair_profiles[0].tts_model_id.empty());
+        }
     }
 
     // 5. Installed-aware S2T model resolution (prevents stale/deleted pair_profiles from unloading Mic S2T)
@@ -1485,7 +1671,8 @@ void test_perf_optimizations_and_human_speech()
         core::Settings s;
         s.apply_performance_profile(1, 12); // VRChat Low-Lag
         CHECK(s.perf_profile == 1);
-        CHECK(s.whisper_dynamic_ctx == false);
+        CHECK(s.whisper_dynamic_ctx == true);
+        CHECK(s.tts_sherpa_threads == 2);
         CHECK(s.live_partial_preview == false);
         CHECK(s.pause_partials_in_vrchat == true);
         CHECK(s.low_priority_ai == true);
@@ -1502,7 +1689,8 @@ void test_perf_optimizations_and_human_speech()
         std::filesystem::remove(tmp, ec);
 
         CHECK(l.perf_profile == 1);
-        CHECK(l.whisper_dynamic_ctx == false);
+        CHECK(l.whisper_dynamic_ctx == true);
+        CHECK(l.tts_sherpa_threads == 2);
         CHECK(l.whisper_beam_size == 1);
         CHECK(l.whisper_gpu_device == 1);
         CHECK(l.local_llm_gpu_device == 0);
@@ -1543,7 +1731,9 @@ void test_perf_optimizations_and_human_speech()
         // Settings round-trip for beam_size, asr_rolling_context, adaptive_endpoint, gtcrn_mic_denoiser, peer_vad_min_silence_ms
         core::Settings s2;
         CHECK(s2.mic_noise_suppression == 1);
-        CHECK(s2.whisper_dynamic_ctx == false);
+        CHECK(s2.whisper_dynamic_ctx == true);
+        CHECK(s2.tts_sherpa_threads == 4);
+        CHECK(s2.tts_sherpa_steps == 5);
         CHECK(s2.asr_rolling_context == false);
         CHECK(s2.adaptive_endpoint == false);
         CHECK(s2.gtcrn_mic_denoiser == false);
@@ -1615,6 +1805,42 @@ void test_perf_optimizations_and_human_speech()
         CHECK(asr::normalize_sherpa_lang_code("<|ja|>") == "ja");
         CHECK(asr::normalize_sherpa_lang_code("<|yue|>") == "zh");
         CHECK(asr::normalize_sherpa_lang_code("<|nospeech|>").empty());
+        CHECK(asr::normalize_sensevoice_lang("zh") == "zh");
+        CHECK(asr::normalize_sensevoice_lang("zh-tw") == "zh");
+        CHECK(asr::normalize_sensevoice_lang("ja") == "ja");
+        CHECK(asr::normalize_sensevoice_lang("ko") == "ko");
+        CHECK(asr::normalize_sensevoice_lang("en") == "en");
+        CHECK(asr::normalize_sensevoice_lang("yue") == "yue");
+        CHECK(asr::normalize_sensevoice_lang("auto") == "auto");
+        CHECK(asr::normalize_sensevoice_lang("") == "auto");
+        CHECK(asr::normalize_sensevoice_lang("ru") == "auto");
+
+        // Locked-language script guard (blocks cross-language leaks while preserving loanwords)
+        CHECK(asr::matches_locked_asr_script("警察出来了。", "zh"));
+        CHECK(asr::matches_locked_asr_script("啊，又reset了。", "zh"));
+        CHECK(asr::matches_locked_asr_script("OK，你先。", "zh"));
+        CHECK(asr::matches_locked_asr_script("100%", "zh"));
+        CHECK(!asr::matches_locked_asr_script("Sorry.", "zh"));
+        CHECK(!asr::matches_locked_asr_script("Buenos días", "zh"));
+        CHECK(!asr::matches_locked_asr_script("é isso", "zh"));
+        CHECK(!asr::matches_locked_asr_script("배가 오죠?", "zh"));
+        CHECK(!asr::matches_locked_asr_script("재겠다对。", "zh"));
+        CHECK(!asr::matches_locked_asr_script("좋啊と。", "zh"));
+        CHECK(!asr::matches_locked_asr_script("क्या अच्छे वाले", "zh"));
+        CHECK(!asr::matches_locked_asr_script("ありますね。", "zh"));
+        CHECK(asr::matches_locked_asr_script("すごいね", "ja"));
+        CHECK(asr::matches_locked_asr_script("大丈夫", "ja"));
+        CHECK(asr::matches_locked_asr_script("OKですね", "ja"));
+        CHECK(!asr::matches_locked_asr_script("Good morning.", "ja"));
+        CHECK(!asr::matches_locked_asr_script("배가 오죠?", "ja"));
+        CHECK(asr::matches_locked_asr_script("안녕하세요", "ko"));
+        CHECK(!asr::matches_locked_asr_script("Hello", "ko"));
+        CHECK(asr::matches_locked_asr_script("Привет, VRChat!", "ru"));
+        CHECK(asr::matches_locked_asr_script("Привіт", "uk"));
+        CHECK(!asr::matches_locked_asr_script("Bueno.", "ru"));
+        CHECK(asr::matches_locked_asr_script("Buenos días", "es"));
+        CHECK(!asr::matches_locked_asr_script("你好", "en"));
+        CHECK(asr::matches_locked_asr_script("Sorry.", "auto"));
 
         // Adaptive fast endpointing triggers earlier on crisp short replies (<1.8s)
         {
@@ -1653,14 +1879,17 @@ void test_perf_optimizations_and_human_speech()
         CHECK(mm.find("qwen3.5-0.8b-q4") != nullptr);
         CHECK(mm.find("llama-runtime-cuda13") != nullptr);
         CHECK(mm.find("sherpa-runtime") != nullptr);
+        CHECK(!core::ModelManager::is_tts_enabled_sherpa_path(""));
+        CHECK(!core::ModelManager::is_tts_enabled_sherpa_path(
+            "C:\\models\\sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-no-tts-lib\\lib\\sherpa-onnx-c-api.dll"));
+        CHECK(core::ModelManager::is_tts_enabled_sherpa_path(
+            "C:\\models\\sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-lib\\lib\\sherpa-onnx-c-api.dll"));
         CHECK(mm.find("ten-vad") != nullptr);
         CHECK(mm.find("gtcrn-denoiser") != nullptr);
         CHECK(mm.find("sherpa-gigaam-v4-ru-en") != nullptr &&
               mm.find("sherpa-gigaam-v4-ru-en")->supports_language("ru") &&
               mm.find("sherpa-gigaam-v4-ru-en")->supports_language("en"));
-        CHECK(mm.find("sherpa-gigaam-v3-ru") != nullptr && mm.find("sherpa-gigaam-v3-ru")->supports_language("ru"));
         CHECK(asr::classify_sherpa_asr_id("sherpa-gigaam-v4-ru-en") == asr::SherpaAsrKind::gigaam);
-        CHECK(asr::classify_sherpa_asr_id("sherpa-gigaam-v3-ru") == asr::SherpaAsrKind::gigaam);
         CHECK(mm.find("sherpa-parakeet-ja-int8") != nullptr && mm.find("sherpa-parakeet-ja-int8")->supports_language("ja"));
         CHECK(mm.find("sherpa-sensevoice-int8") != nullptr && mm.find("sherpa-sensevoice-int8")->supports_language("ja") &&
               mm.find("sherpa-sensevoice-int8")->supports_language("ko"));

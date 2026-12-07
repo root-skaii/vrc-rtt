@@ -11,7 +11,7 @@ struct EnvConfig {
 
     std::string opencode_api_key;
     std::string opencode_base_url{"https://opencode.ai/zen/go/v1"};
-    std::string opencode_model{"deepseek-v4.1-flash"};
+    std::string opencode_model{"qwen3.8-flash"};
 
     std::string dashscope_api_key;
     std::string dashscope_region{"intl"}; // "intl" (Singapore) or "cn" (Beijing)

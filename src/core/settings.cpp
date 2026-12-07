@@ -99,14 +99,16 @@ std::string sanitize_pipe_field(std::string_view s)
 
 std::string encode_pair_profile(const LanguagePairProfile& p)
 {
-    return std::format("{}|{}|{}|{}|{}|{}|{}",
+    return std::format("{}|{}|{}|{}|{}|{}|{}|{}|{}",
                        sanitize_pipe_field(p.pair_key),
                        static_cast<int>(p.tone),
                        static_cast<int>(p.chatbox_format),
                        p.show_back_check ? 1 : 0,
                        sanitize_pipe_field(p.mic_asr_id),
                        sanitize_pipe_field(p.peer_asr_id),
-                       sanitize_pipe_field(p.tts_voice));
+                       sanitize_pipe_field(p.tts_voice),
+                       p.tts_provider,
+                       sanitize_pipe_field(p.tts_model_id));
 }
 
 bool decode_pair_profile(std::string_view raw, LanguagePairProfile& out)
@@ -147,6 +149,8 @@ bool decode_pair_profile(std::string_view raw, LanguagePairProfile& out)
     out.mic_asr_id     = std::string{parts[4]};
     out.peer_asr_id    = std::string{parts[5]};
     out.tts_voice      = (parts.size() >= 7) ? std::string{parts[6]} : std::string{};
+    out.tts_provider   = (parts.size() >= 8) ? std::clamp(parse_int(parts[7], -1), -1, 4) : -1;
+    out.tts_model_id   = (parts.size() >= 9) ? std::string{parts[8]} : std::string{};
     return true;
 }
 
@@ -158,7 +162,7 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
     const unsigned cpus = std::max(2u, logical_cpus);
     if (perf_profile == 1) {
         // VRChat Low-Lag: protect VRChat's single main thread and GPU frame pacing above all else.
-        whisper_dynamic_ctx       = false;
+        whisper_dynamic_ctx       = true;
         whisper_beam_size         = 1;
         live_partial_preview      = false;
         pause_partials_in_vrchat  = true;
@@ -166,6 +170,7 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
         reserve_vrchat_cores      = true;
         whisper_threads           = static_cast<int>(std::clamp(cpus / 3u, 2u, 4u));
         local_llm_threads         = static_cast<int>(std::clamp(cpus / 3u, 2u, 4u));
+        tts_sherpa_threads        = 2;
         local_llm_idle_unload_min = 3;
     } else if (perf_profile == 2) {
         // Max Speed: lowest end-to-end latency for benchmarking or high-end PCs.
@@ -177,10 +182,11 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
         reserve_vrchat_cores      = false;
         whisper_threads           = static_cast<int>(std::clamp(cpus / 2u, 4u, 8u));
         local_llm_threads         = static_cast<int>(std::clamp(cpus / 2u, 4u, 8u));
+        tts_sherpa_threads        = static_cast<int>(std::clamp(cpus / 2u, 4u, 6u));
         local_llm_idle_unload_min = 0;
     } else {
         // Balanced (default): fast + clean accuracy + smooth with VRChat.
-        whisper_dynamic_ctx       = false;
+        whisper_dynamic_ctx       = true;
         whisper_beam_size         = 1;
         live_partial_preview      = true;
         pause_partials_in_vrchat  = true;
@@ -188,6 +194,7 @@ void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
         reserve_vrchat_cores      = true;
         whisper_threads           = static_cast<int>(std::clamp(cpus / 2u, 2u, 6u));
         local_llm_threads         = static_cast<int>(std::clamp(cpus / 2u, 2u, 6u));
+        tts_sherpa_threads        = static_cast<int>(std::clamp(cpus / 3u, 2u, 4u));
         local_llm_idle_unload_min = 5;
     }
 }
@@ -204,9 +211,17 @@ void Settings::save_current_pair_profile()
     prof.mic_asr_id      = active_whisper_id;
     prof.peer_asr_id     = active_peer_asr_id;
     prof.tts_voice       = tts_voice;
+    if (tts_setup_mode == 1) {
+        prof.tts_provider = tts_provider;
+        prof.tts_model_id = tts_sherpa_model_id;
+    }
 
     for (auto& existing : pair_profiles) {
         if (existing.pair_key == key) {
+            if (tts_setup_mode != 1) {
+                prof.tts_provider = existing.tts_provider;
+                prof.tts_model_id = existing.tts_model_id;
+            }
             existing = std::move(prof);
             return;
         }
@@ -227,6 +242,10 @@ bool Settings::apply_pair_profile(std::string_view my_lang, std::string_view tar
             if (!prof.mic_asr_id.empty()) { active_whisper_id = prof.mic_asr_id; }
             active_peer_asr_id = prof.peer_asr_id;
             tts_voice          = prof.tts_voice;
+            if (tts_setup_mode == 1 && prof.tts_provider >= 0) {
+                tts_provider        = prof.tts_provider;
+                tts_sherpa_model_id = prof.tts_model_id;
+            }
             return true;
         }
     }
@@ -239,6 +258,15 @@ void Settings::scrub_deleted_asr_model(std::string_view deleted_id)
     for (auto& prof : pair_profiles) {
         if (prof.mic_asr_id == deleted_id)  { prof.mic_asr_id.clear(); }
         if (prof.peer_asr_id == deleted_id) { prof.peer_asr_id.clear(); }
+    }
+}
+
+void Settings::scrub_deleted_tts_model(std::string_view deleted_id)
+{
+    if (deleted_id.empty()) { return; }
+    if (tts_sherpa_model_id == deleted_id) { tts_sherpa_model_id.clear(); }
+    for (auto& prof : pair_profiles) {
+        if (prof.tts_model_id == deleted_id) { prof.tts_model_id.clear(); }
     }
 }
 
@@ -384,15 +412,34 @@ bool Settings::load(std::string_view path)
     chatbox_format       = static_cast<ChatboxFormat>(
         std::clamp(cfg.get_int("osc", "chatbox_format", static_cast<int>(chatbox_format)), 0, 1));
 
-    tts_provider      = std::clamp(cfg.get_int("tts", "provider", tts_provider), 0, 3);
+    tts_provider      = std::clamp(cfg.get_int("tts", "provider", tts_provider), 0, 4);
     tts_direction     = std::clamp(cfg.get_int("tts", "direction", tts_direction), 0, 2);
+    tts_setup_mode    = std::clamp(cfg.get_int("tts", "setup_mode", tts_setup_mode), 0, 1);
     tts_voice         = std::string{cfg.get("tts", "voice", tts_voice)};
     if (auto u = cfg.get("tts", "openai_url", tts_openai_url); !u.empty()) { tts_openai_url = std::string{u}; }
     if (auto m = cfg.get("tts", "openai_model", tts_openai_model); !m.empty()) { tts_openai_model = std::string{m}; }
     if (auto v = cfg.get("tts", "voicevox_url", tts_voicevox_url); !v.empty()) { tts_voicevox_url = std::string{v}; }
-    tts_output_device = std::string{cfg.get("tts", "output_device", tts_output_device)};
-    tts_volume        = std::clamp(cfg.get_float("tts", "volume", tts_volume), 0.0f, 1.0f);
-    tts_speed         = std::clamp(cfg.get_float("tts", "speed", tts_speed), 0.6f, 1.6f);
+    tts_output_device        = std::string{cfg.get("tts", "output_device", tts_output_device)};
+    tts_volume               = std::clamp(cfg.get_float("tts", "volume", tts_volume), 0.0f, 1.0f);
+    tts_speed                = std::clamp(cfg.get_float("tts", "speed", tts_speed), 0.6f, 1.6f);
+    tts_sherpa_model_id      = std::string{cfg.get("tts", "sherpa_model_id", tts_sherpa_model_id)};
+    tts_sherpa_threads       = std::clamp(cfg.get_int("tts", "sherpa_threads", tts_sherpa_threads), 1, 8);
+    tts_sherpa_steps         = std::clamp(cfg.get_int("tts", "sherpa_steps", tts_sherpa_steps), 1, 16);
+    tts_sherpa_silence_scale = std::clamp(cfg.get_float("tts", "sherpa_silence_scale", tts_sherpa_silence_scale), 0.0f, 1.0f);
+    tts_ref_audio_path       = std::string{cfg.get("tts", "ref_audio_path", tts_ref_audio_path)};
+    tts_ref_text             = std::string{cfg.get("tts", "ref_text", tts_ref_text)};
+    tts_wait_for_peer_silence = cfg.get_bool("tts", "wait_for_peer_silence", tts_wait_for_peer_silence);
+    tts_mic_passthrough      = cfg.get_bool("tts", "mic_passthrough", tts_mic_passthrough);
+    tts_passthrough_hotkey_enabled = cfg.get_bool("tts", "passthrough_hotkey_enabled", tts_passthrough_hotkey_enabled);
+    if (auto ch = cfg.get("tts", "passthrough_chord", {}); !ch.empty()) {
+        strata::key_chord parsed{};
+        if (strata::chord_from_string(ch, parsed)) { tts_passthrough_chord = parsed; }
+    }
+    tts_sidecar_enabled         = cfg.get_bool("tts", "sidecar_enabled", tts_sidecar_enabled);
+    tts_sidecar_exe             = std::string{cfg.get("tts", "sidecar_exe", tts_sidecar_exe)};
+    tts_sidecar_args            = std::string{cfg.get("tts", "sidecar_args", tts_sidecar_args)};
+    tts_sidecar_health_url      = std::string{cfg.get("tts", "sidecar_health_url", tts_sidecar_health_url)};
+    tts_sidecar_idle_unload_min = std::clamp(cfg.get_int("tts", "sidecar_idle_unload_min", tts_sidecar_idle_unload_min), 0, 60);
 
     file_log_enabled   = cfg.get_bool("logs", "file_log", file_log_enabled);
     save_session_jsonl = cfg.get_bool("logs", "save_session_jsonl", save_session_jsonl);
@@ -503,6 +550,7 @@ bool Settings::save(std::string_view path) const
 
     cfg.set_int("tts", "provider", tts_provider);
     cfg.set_int("tts", "direction", tts_direction);
+    cfg.set_int("tts", "setup_mode", tts_setup_mode);
     cfg.set("tts", "voice", tts_voice);
     cfg.set("tts", "openai_url", tts_openai_url);
     cfg.set("tts", "openai_model", tts_openai_model);
@@ -510,6 +558,21 @@ bool Settings::save(std::string_view path) const
     cfg.set("tts", "output_device", tts_output_device);
     cfg.set_float("tts", "volume", tts_volume);
     cfg.set_float("tts", "speed", tts_speed);
+    cfg.set("tts", "sherpa_model_id", tts_sherpa_model_id);
+    cfg.set_int("tts", "sherpa_threads", tts_sherpa_threads);
+    cfg.set_int("tts", "sherpa_steps", tts_sherpa_steps);
+    cfg.set_float("tts", "sherpa_silence_scale", tts_sherpa_silence_scale);
+    cfg.set("tts", "ref_audio_path", tts_ref_audio_path);
+    cfg.set("tts", "ref_text", tts_ref_text);
+    cfg.set_bool("tts", "wait_for_peer_silence", tts_wait_for_peer_silence);
+    cfg.set_bool("tts", "mic_passthrough", tts_mic_passthrough);
+    cfg.set_bool("tts", "passthrough_hotkey_enabled", tts_passthrough_hotkey_enabled);
+    cfg.set("tts", "passthrough_chord", strata::chord_to_string(tts_passthrough_chord));
+    cfg.set_bool("tts", "sidecar_enabled", tts_sidecar_enabled);
+    cfg.set("tts", "sidecar_exe", tts_sidecar_exe);
+    cfg.set("tts", "sidecar_args", tts_sidecar_args);
+    cfg.set("tts", "sidecar_health_url", tts_sidecar_health_url);
+    cfg.set_int("tts", "sidecar_idle_unload_min", tts_sidecar_idle_unload_min);
 
     cfg.set_bool("logs", "file_log", file_log_enabled);
     cfg.set_bool("logs", "save_session_jsonl", save_session_jsonl);

@@ -644,6 +644,17 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                     ui.tooltip("Voice Typing Mode: Mic dictation fills the text box so you can edit before sending");
                 }
 
+                if (settings_.tts_provider != 0 &&
+                    (settings_.tts_direction == 1 || settings_.tts_direction == 2)) {
+                    const char* lbl = settings_.tts_mic_passthrough ? "TTS: Off" : "TTS: On";
+                    if (ui.button(lbl, settings_.tts_mic_passthrough ? button_variant::outline : button_variant::primary)) {
+                        coord_.toggle_tts_passthrough();
+                    }
+                    if (ui.item_hovered()) {
+                        ui.tooltip("Toggle outgoing voice TTS vs raw Mic Passthrough");
+                    }
+                }
+
                 if (ui.toggle("Auto-scroll", settings_.live_auto_scroll)) {
                     if (settings_.live_auto_scroll) { feed_settle_frames_ = 3; }
                     (void)settings_.save(core::paths::settings_file());

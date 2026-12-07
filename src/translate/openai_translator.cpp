@@ -103,7 +103,8 @@ TranslationResult run_openai_compat_translation(
     const core::Settings&                           settings,
     const core::Glossary&                           glossary,
     const std::function<void(std::string_view acc)>& on_partial_text,
-    std::atomic<bool>*                              cancel_flag)
+    std::atomic<bool>*                              cancel_flag,
+    const std::function<void(std::string_view txt)>& on_translation_ready)
 {
     TranslationResult out;
     out.engine_used = ep.name;
@@ -113,11 +114,12 @@ TranslationResult run_openai_compat_translation(
         return out;
     }
 
-    const std::string url = build_chat_url(ep.base_url);
+    const std::string url        = build_chat_url(ep.base_url);
+    const std::string no_thk_key = url + "|" + ep.model;
     bool use_think_disable = ep.try_disable_thinking && !ep.qwen_mt_format;
     {
         const std::lock_guard lock{g_no_think_mu};
-        if (g_endpoints_without_thinking_param.contains(url)) { use_think_disable = false; }
+        if (g_endpoints_without_thinking_param.contains(no_thk_key)) { use_think_disable = false; }
     }
 
     const core::Json msgs = ep.qwen_mt_format
@@ -139,10 +141,10 @@ TranslationResult run_openai_compat_translation(
                 payload.set("temperature", 0.0);
                 payload.set("max_tokens", 256);
             } else if (ep.hymt15_format) {
-                payload.set("temperature", 0.25);
+                payload.set("temperature", 0.10);
                 payload.set("top_p", 0.6);
                 payload.set("top_k", 20);
-                payload.set("repeat_penalty", 1.08);
+                payload.set("repeat_penalty", 1.05);
                 payload.set("max_tokens", 192);
             } else {
                 payload.set("temperature", 0.2);
@@ -179,8 +181,12 @@ TranslationResult run_openai_compat_translation(
         }
 
         raw_out.clear();
-        const auto attempt_t0 = std::chrono::steady_clock::now();
-        bool       got_first  = false;
+        const auto attempt_t0  = std::chrono::steady_clock::now();
+        bool       got_first   = false;
+        bool       fired_line1 = false;
+        const bool expect_check_line = !ep.qwen_mt_format && !ep.plamo3_format && !ep.hymt15_format &&
+                                       !ep.compact_prompt && settings.show_back_check &&
+                                       (req.dir == core::UtteranceDirection::outgoing);
         const auto sse = core::http_post_sse(
             url, payload.dump(false), headers,
             [&](std::string_view data_line) -> bool {
@@ -200,9 +206,20 @@ TranslationResult run_openai_compat_translation(
                                                   .count();
                             }
                             raw_out.append(piece);
-                            if (on_partial_text) {
+                            const bool inside_think = (raw_out.find("<think>") != std::string::npos &&
+                                                       raw_out.find("</think>") == std::string::npos);
+                            if (!inside_think) {
                                 const auto parsed = parse_translation_output(raw_out);
-                                if (!parsed.translation.empty()) { on_partial_text(parsed.translation); }
+                                if (!parsed.translation.empty()) {
+                                    if (on_partial_text) { on_partial_text(parsed.translation); }
+                                    if (expect_check_line && !fired_line1 && raw_out.find('\n') != std::string::npos) {
+                                        fired_line1  = true;
+                                        out.line1_ms = std::chrono::duration<double, std::milli>(
+                                                           std::chrono::steady_clock::now() - attempt_t0)
+                                                           .count();
+                                        if (on_translation_ready) { on_translation_ready(parsed.translation); }
+                                    }
+                                }
                             }
                         }
                     }
@@ -247,7 +264,7 @@ TranslationResult run_openai_compat_translation(
     if (!ok && use_think_disable && status == 400 && contains_param_error(err_body)) {
         {
             const std::lock_guard lock{g_no_think_mu};
-            g_endpoints_without_thinking_param.insert(url);
+            g_endpoints_without_thinking_param.insert(no_thk_key);
         }
         out.error.clear();
         ok = attempt(false, raw_text, status, err_body);

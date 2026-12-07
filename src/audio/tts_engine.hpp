@@ -1,9 +1,13 @@
 #pragma once
 
+#include "audio/sherpa_tts_engine.hpp"
+#include "audio/tts_server_mgr.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <string>
@@ -17,12 +21,13 @@ enum class TtsProvider : std::uint8_t {
     off             = 0,
     windows_natural = 1, // Built-in Windows OneCore / Natural & SAPI5 voices (offline, 0 ms startup)
     voicevox        = 2, // Local VOICEVOX engine (http://127.0.0.1:50021, expressive Japanese neural TTS)
-    openai_compat   = 3, // OpenAI /v1/audio/speech (Kokoro-FastAPI, Piper-HTTP, OpenedAI-Speech, OpenAI)
+    openai_compat   = 3, // OpenAI /v1/audio/speech (Kokoro-FastAPI, Qwen3-TTS, Irodori-TTS-Server, OpenAI)
+    sherpa_local    = 4, // In-process Sherpa-ONNX CPU neural TTS (Supertonic 3, Kokoro, Piper, Pocket, ZipVoice)
 };
 
 enum class TtsDirectionMode : std::uint8_t {
-    incoming_only = 0, // Speak translated incoming VRChat voices
-    outgoing_only = 1, // Speak translated outgoing text (e.g., to headphones or VB-CABLE)
+    incoming_only = 0, // Speak translated incoming peer voices
+    outgoing_only = 1, // Speak translated outgoing text (e.g., to headphones or a Virtual Audio Cable)
     both          = 2,
 };
 
@@ -44,6 +49,25 @@ struct TtsConfig {
     std::string      output_device_name;                           // Empty = default Windows audio output
     float            volume{0.85f};                                // 0.0 .. 1.0
     float            speed{1.0f};                                  // 0.6 .. 1.6
+
+    // In-process Sherpa-ONNX local TTS settings
+    std::string sherpa_dll_path;
+    std::string sherpa_model_dir;
+    std::string sherpa_model_id;
+    int         sherpa_threads{4};
+    int         sherpa_flow_steps{5};
+    float       sherpa_silence_scale{0.2f};
+    std::string ref_audio_path;
+    std::string ref_text;
+
+    // Thread scheduling & VRChat coexistence
+    bool low_priority{true};
+    bool reserve_vrchat_cores{true};
+
+    // Turn-taking & external sidecar options
+    bool                   wait_for_peer_silence{true};
+    bool                   sidecar_enabled{false};
+    TtsServerLaunchOptions sidecar_opts{};
 };
 
 struct WavPcm {
@@ -68,8 +92,22 @@ struct WavPcm {
 // Enumerates Windows OneCore / Natural + SAPI5 voices installed on this machine.
 [[nodiscard]] std::vector<TtsVoiceInfo> enumerate_windows_tts_voices();
 
-// Enumerates Windows waveOut playback device names (for routing TTS to headphones or VB-CABLE).
+// Selects the best matching Windows voice token ID for an explicit voice preference or ISO 639-1 language code.
+[[nodiscard]] std::string select_windows_tts_voice(std::span<const TtsVoiceInfo> voices,
+                                                   std::string_view              preferred_voice,
+                                                   std::string_view              lang_code);
+
+// Returns true if at least one enumerated Windows voice supports the given language code.
+[[nodiscard]] bool windows_tts_has_language(std::span<const TtsVoiceInfo> voices, std::string_view lang_code);
+
+// Enumerates Windows waveOut playback device names (for routing TTS to headphones or virtual cables).
 [[nodiscard]] std::vector<std::string> enumerate_tts_output_devices();
+
+// Detects the best Virtual Audio Cable playback device from an enumerated waveOut device list (empty if none).
+[[nodiscard]] std::string detect_virtual_audio_cable(std::span<const std::string> output_devices);
+
+// Parses a leading integer speaker ID from strings like "3" or "3: zf_1 (ZH Female)".
+[[nodiscard]] int parse_speaker_id_or_default(std::string_view voice_str, int default_sid = 0) noexcept;
 
 // Asynchronous queued TTS playback engine with Echo Guard activity reporting.
 class TtsEngine {
@@ -79,44 +117,82 @@ public:
     TtsEngine(const TtsEngine&)            = delete;
     TtsEngine& operator=(const TtsEngine&) = delete;
 
+    void set_on_update(std::function<void()> cb);
+    void set_peer_busy_callback(std::function<bool()> cb);
     void start();
     void stop();
     void configure(TtsConfig cfg);
 
     // Enqueues text to be spoken asynchronously (caps queue depth to avoid stale backlog).
-    void speak(std::string text, std::string lang_code);
+    void speak(std::string text, std::string lang_code, bool is_outgoing = false);
     void cancel_all();
+    void unload_local_model();
+    void stop_sidecar();
+    bool unload_sidecar_if_idle(int idle_minutes);
 
-    [[nodiscard]] bool         is_speaking() const noexcept { return speaking_.load(std::memory_order_acquire); }
-    [[nodiscard]] std::int64_t last_spoken_ms() const noexcept { return last_spoken_ms_.load(std::memory_order_acquire); }
-    [[nodiscard]] std::string  last_error() const;
+    [[nodiscard]] bool                     is_speaking() const noexcept { return speaking_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::int64_t             last_spoken_ms() const noexcept { return last_spoken_ms_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::string              last_error() const;
+    [[nodiscard]] bool                     is_local_model_loaded() const noexcept { return sherpa_tts_.is_loaded(); }
+    [[nodiscard]] bool                     is_sidecar_running() const noexcept { return sidecar_mgr_.is_running(); }
+    [[nodiscard]] std::vector<std::string> sherpa_voice_labels() const { return sherpa_tts_.voice_labels(); }
 
 private:
     struct Job {
         std::string text;
         std::string lang_code;
+        bool        is_outgoing{};
+    };
+
+    struct PlayChunk {
+        std::vector<std::int16_t> samples;
+        std::uint16_t             channels{1};
+        std::uint32_t             sample_rate{24000};
+        float                     volume{0.85f};
+        std::string               output_device_name;
     };
 
     void worker_loop();
+    void playback_loop();
+    void enqueue_playback_chunk(PlayChunk chunk);
     bool speak_windows_sapi(const TtsConfig& cfg, const Job& job, std::string& err_out);
     bool speak_voicevox(const TtsConfig& cfg, const Job& job, std::string& err_out);
     bool speak_openai_compat(const TtsConfig& cfg, const Job& job, std::string& err_out);
+    bool speak_sherpa_local(const TtsConfig& cfg, const Job& job, std::string& err_out);
     bool play_wav_bytes(std::span<const std::uint8_t> wav_bytes,
                         float                         volume,
                         std::string_view              output_device_name,
                         std::string&                  err_out);
+    bool play_pcm_samples(std::vector<std::int16_t> samples,
+                          std::uint16_t             channels,
+                          std::uint32_t             sample_rate,
+                          float                     volume,
+                          std::string_view          output_device_name,
+                          std::string&              err_out);
 
     mutable std::mutex      mu_;
+    mutable std::mutex      local_mu_;
     std::condition_variable cv_;
     TtsConfig               cfg_{};
+    bool                    preload_req_{false};
     std::deque<Job>         queue_;
     std::string             last_error_;
+    std::function<void()>   on_update_;
+    std::function<bool()>   is_peer_busy_;
+    SherpaTtsEngine         sherpa_tts_;
+    TtsServerManager        sidecar_mgr_;
+
+    mutable std::mutex      play_mu_;
+    std::condition_variable play_cv_;
+    std::deque<PlayChunk>   play_queue_;
+    void*                   play_wake_event_{nullptr}; // Win32 HANDLE signaled on cancel/stop
 
     std::atomic<bool>         stop_req_{false};
     std::atomic<bool>         cancel_cur_{false};
     std::atomic<bool>         speaking_{false};
     std::atomic<std::int64_t> last_spoken_ms_{0};
     std::jthread              thread_;
+    std::jthread              play_thread_;
 };
 
 } // namespace vrctt::audio

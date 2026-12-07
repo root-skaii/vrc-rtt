@@ -325,34 +325,73 @@ void lint_shell_layouts()
         settings.live_compact_mode = false;
     }
 
-    // Verify all TTS Engine UI modes (Windows Natural / VOICEVOX / Kokoro) render cleanly with zero overflows
+    // Verify Auto (Simple) & Custom (Advanced) TTS Engine UI modes (Windows / VOICEVOX / OpenAI / Sherpa)
+    // plus Live footer Mic Passthrough button render cleanly with zero overflows
     {
         shell.set_tab(vrctt::ui::NavTab::settings);
         shell.set_settings_subtab(1);
-        for (int prov = 1; prov <= 3; ++prov) {
-            settings.tts_provider = prov;
-            for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
-                diags.clear();
-                for (int f = 0; f < 4; ++f) {
-                    strata::input_state in{};
-                    in.display_size = sz;
-                    in.delta_time   = 1.0f / 60.0f;
-                    ui.begin_frame(in);
-                    shell.frame(ui);
-                    ui.end_frame();
-                }
-                for (const auto& d : diags) {
-                    std::fprintf(stderr, "UI LINT DIAG [TTS=%d @ %.0fx%.0f]: %s\n", prov, sz.x, sz.y, d.c_str());
-                    ++g_failed;
-                }
-                for (const auto& is : ui.audit_ui()) {
-                    std::fprintf(stderr, "UI LINT AUDIT [TTS=%d @ %.0fx%.0f] (%.*s): %s\n",
-                                 prov, sz.x, sz.y, static_cast<int>(is.kind.size()), is.kind.data(), is.detail.c_str());
-                    ++g_failed;
+        for (int mode = 0; mode <= 1; ++mode) {
+            settings.tts_setup_mode = mode;
+            const int max_prov      = (mode == 0) ? 4 : 4;
+            const int start_prov    = (mode == 0) ? 0 : 1;
+            for (int prov = start_prov; prov <= max_prov; ++prov) {
+                if (mode == 0 && prov > 0 && prov < 4) { continue; }
+                settings.tts_provider                   = prov;
+                settings.tts_direction                  = (prov == 4) ? 1 : 0;
+                settings.tts_passthrough_hotkey_enabled = (mode == 1 && prov == 4);
+                for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
+                    diags.clear();
+                    for (int f = 0; f < 4; ++f) {
+                        strata::input_state in{};
+                        in.display_size = sz;
+                        in.delta_time   = 1.0f / 60.0f;
+                        ui.begin_frame(in);
+                        shell.frame(ui);
+                        ui.end_frame();
+                    }
+                    for (const auto& d : diags) {
+                        std::fprintf(stderr, "UI LINT DIAG [TTSMode=%d Prov=%d @ %.0fx%.0f]: %s\n",
+                                     mode, prov, sz.x, sz.y, d.c_str());
+                        ++g_failed;
+                    }
+                    for (const auto& is : ui.audit_ui()) {
+                        std::fprintf(stderr, "UI LINT AUDIT [TTSMode=%d Prov=%d @ %.0fx%.0f] (%.*s): %s\n",
+                                     mode, prov, sz.x, sz.y, static_cast<int>(is.kind.size()), is.kind.data(), is.detail.c_str());
+                        ++g_failed;
+                    }
                 }
             }
         }
-        settings.tts_provider = 0;
+
+        // Audit Live view with outgoing TTS Passthrough toggle visible in footer
+        shell.set_tab(vrctt::ui::NavTab::live);
+        settings.tts_provider  = 4;
+        settings.tts_direction = 1;
+        for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
+            diags.clear();
+            for (int f = 0; f < 4; ++f) {
+                strata::input_state in{};
+                in.display_size = sz;
+                in.delta_time   = 1.0f / 60.0f;
+                ui.begin_frame(in);
+                shell.frame(ui);
+                ui.end_frame();
+            }
+            for (const auto& d : diags) {
+                std::fprintf(stderr, "UI LINT DIAG [Live+TTS @ %.0fx%.0f]: %s\n", sz.x, sz.y, d.c_str());
+                ++g_failed;
+            }
+            for (const auto& is : ui.audit_ui()) {
+                std::fprintf(stderr, "UI LINT AUDIT [Live+TTS @ %.0fx%.0f] (%.*s): %s\n",
+                             sz.x, sz.y, static_cast<int>(is.kind.size()), is.kind.data(), is.detail.c_str());
+                ++g_failed;
+            }
+        }
+
+        settings.tts_setup_mode                 = 0;
+        settings.tts_provider                   = 0;
+        settings.tts_direction                  = 0;
+        settings.tts_passthrough_hotkey_enabled = false;
     }
 
     // Verify alternate multi-language pairs show dynamic labels without hardcoded RU/JA UI text or layout overflows

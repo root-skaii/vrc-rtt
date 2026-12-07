@@ -22,6 +22,7 @@ enum class ModelKind : std::uint8_t {
     llama_runtime,
     sherpa_runtime,
     audio_enhancer,
+    tts_model,
 };
 
 struct ModelCatalogEntry {
@@ -92,13 +93,18 @@ public:
     [[nodiscard]] std::string   extra_path_for_id(std::string_view id) const;
     [[nodiscard]] bool          is_installed(std::string_view id) const;
     [[nodiscard]] bool          is_asr_runnable(std::string_view id) const;
+    [[nodiscard]] bool          is_tts_runnable(std::string_view id) const;
     [[nodiscard]] std::string   resolve_asr_model(std::string_view lang_code,
                                                   std::string_view preferred_id,
                                                   std::string_view fallback_id = {}) const;
+    [[nodiscard]] std::string   resolve_tts_model(std::string_view lang_code,
+                                                  std::string_view preferred_id = {}) const;
     [[nodiscard]] std::uint64_t installed_size_bytes(std::string_view id) const;
     void                        refresh_install_cache() const;
     [[nodiscard]] std::string   llama_server_exe_path() const;
     [[nodiscard]] std::string   sherpa_dll_path() const;
+    [[nodiscard]] bool          sherpa_runtime_has_tts() const;
+    [[nodiscard]] static bool   is_tts_enabled_sherpa_path(std::string_view dll_path) noexcept;
 
     // Starts concurrent background download for `id`. Returns false only if `id` (or another runtime sharing `runtime/`) is active.
     // `on_finished(id, ok)` runs on the worker thread; `on_wake()` pings UI.
@@ -150,6 +156,14 @@ private:
     std::string_view                                lang_code,
     std::string_view                                preferred_id,
     std::string_view                                fallback_id,
+    const std::function<bool(std::string_view id)>& is_runnable);
+
+// Resolves the best Sherpa-ONNX TTS model ID for `lang_code` (prefers runnable installed models first,
+// then falls back to the best catalog recommendation for that language).
+[[nodiscard]] std::string resolve_tts_model_for_language(
+    const std::vector<ModelCatalogEntry>&           catalog,
+    std::string_view                                lang_code,
+    std::string_view                                preferred_id,
     const std::function<bool(std::string_view id)>& is_runnable);
 
 } // namespace vrctt::core

@@ -37,17 +37,21 @@ struct TranslationResult {
     std::string reading_or_check;
     std::string engine_used;
     double      elapsed_ms{};
-    double      ttft_ms{}; // Time to first streamed translation token (0 if non-streaming/cached)
+    double      ttft_ms{};      // Time to first streamed translation token (0 if non-streaming/cached)
+    double      line1_ms{};     // Time when final translation line (`T:`) finished streaming (before `C:` back-check)
     std::string error;
 };
 
 // Calls an OpenAI-compatible /chat/completions endpoint with SSE token streaming.
+// `on_translation_ready` (optional) fires immediately during SSE streaming once line 1 (`T:`) completes
+// with a newline (when Back-Check `C:` follows), enabling OSC & TTS dispatch ~450-1200 ms earlier.
 [[nodiscard]] TranslationResult run_openai_compat_translation(
     const EndpointSpec&                             ep,
     const TranslationRequest&                       req,
     const core::Settings&                           settings,
     const core::Glossary&                           glossary,
-    const std::function<void(std::string_view acc)>& on_partial_text = {},
-    std::atomic<bool>*                              cancel_flag     = nullptr);
+    const std::function<void(std::string_view acc)>& on_partial_text      = {},
+    std::atomic<bool>*                              cancel_flag          = nullptr,
+    const std::function<void(std::string_view txt)>& on_translation_ready = {});
 
 } // namespace vrctt::translate

@@ -350,7 +350,9 @@ core::Json build_hymt15_messages(const TranslationRequest& req,
     const auto& my_lang  = core::find_language(settings.my_language);
     const auto& tgt_lang = core::find_language(settings.target_language);
     const bool  outgoing = (req.dir == core::UtteranceDirection::outgoing);
-    const auto& src_lang = outgoing ? my_lang : tgt_lang;
+    const auto& src_lang = outgoing
+        ? my_lang
+        : (!req.source_lang_override.empty() ? core::find_language(req.source_lang_override) : tgt_lang);
     const auto& dst_lang = outgoing ? tgt_lang : my_lang;
 
     const std::string clean_source{core::text::trim(core::text::sanitize_utf8(req.source_text))};
@@ -472,10 +474,23 @@ ParsedTranslation parse_translation_output(std::string_view raw)
         pos                   = nl + 1;
         if (line.empty()) { continue; }
 
-        if (line.starts_with("T:") || line.starts_with("t:")) {
-            res.translation = std::string{core::text::trim(line.substr(2))};
-        } else if (line.starts_with("C:") || line.starts_with("c:")) {
-            res.reading_or_check = std::string{core::text::trim(line.substr(2))};
+        auto strip_prefix = [](std::string_view line, std::initializer_list<std::string_view> prefixes,
+                               std::string_view& rest_out) -> bool {
+            for (const std::string_view p : prefixes) {
+                if (line.starts_with(p)) {
+                    rest_out = core::text::trim(line.substr(p.size()));
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::string_view rest;
+        // Handle both ASCII `T:`/`C:` and Cyrillic homoglyphs `Т:`/`С:` (or fullwidth `：`) that multilingual LLMs occasionally emit.
+        if (strip_prefix(line, {"T:", "t:", "T：", "t：", "Т:", "т:", "Т：", "т："}, rest)) {
+            res.translation = std::string{rest};
+        } else if (strip_prefix(line, {"C:", "c:", "C：", "c：", "С:", "с:", "С：", "с："}, rest)) {
+            res.reading_or_check = std::string{rest};
         } else if (res.translation.empty()) {
             res.translation = std::string{line};
         }

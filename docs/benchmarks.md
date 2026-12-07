@@ -1,9 +1,9 @@
-# Local AI Model Benchmarks
+# Local & Cloud AI Pipeline Benchmarks
 
 > **About This Benchmark**  
-> This document summarizes empirical latency, accuracy, hallucination, and translation-quality evaluations of local Speech-to-Text (S2T) and offline Translation (GGUF) models supported by VRC-RTT. All measurements were executed directly through VRC-RTT's native inference pipelines-`whisper.cpp v1.9.6` (`whisper.dll` + `parakeet.dll`) and `llama.cpp` (`llama-server`)-to reflect real in-app behavior rather than synthetic framework microbenchmarks.
+> This document summarizes empirical latency, accuracy, hallucination, audio quality, and concurrency evaluations across **every stage** of VRC-RTT: Voice Activity Detection (VAD), Neural Denoising, Speech-to-Text (S2T), Translation (Local GGUF & Cloud APIs), and Local Neural Text-to-Speech (TTS). All measurements were executed directly through VRC-RTT's native inference pipelines-`whisper.cpp v1.9.6` (`whisper.dll` + `parakeet.dll`), `llama.cpp` (`llama-server`), and `sherpa-onnx v2.0.3`-via `vrc_rtt_bench` to reflect real in-app behavior rather than synthetic microbenchmarks.
 >
-> **Reference Test Environment:** Mid-range 8 GB VRAM discrete GPU (NVIDIA RTX 4060, Vulkan backend) · 6-core / 12-thread desktop CPU (AMD Ryzen 5 5500, AVX2 SIMD) · 32 GB RAM · Windows 10 x64.  
+> **Reference Test Environment:** Mid-range 8 GB VRAM discrete GPU (NVIDIA RTX 4060, Vulkan & CUDA 12.4 backends) · 6-core / 12-thread desktop CPU (AMD Ryzen 5 5500, AVX2 SIMD) · 32 GB RAM · Windows 10 x64.  
 > *Absolute timings scale with hardware, active VRChat VRAM pressure, and utterance length; relative rankings and behavioral findings hold across typical gaming PCs.*
 
 ---
@@ -21,79 +21,147 @@ Each model and decoding configuration was evaluated across 17 clips spanning 7 l
 
 | Model & Configuration | Backend | Load | Median | Avg | EU+RU Err | JA Err | Noise Trap (`2.5 s` rumble) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`Parakeet TDT 0.6B v3 (Q8_0)`** *(GPU)* | Parakeet Vulkan | 8.0 s | **112 ms** | 193 ms | **4.2%** | N/A *(EU+RU)* | **Clean (no hallucination)** |
-| **`Parakeet TDT 0.6B v3 (Q4_K)`** *(CPU)* | Parakeet CPU | **0.7 s** | 491 ms | **440 ms** | **5.2%** | N/A *(EU+RU)* | **Clean (no hallucination)** |
+| **`Parakeet TDT 0.6B v3 (Q8_0)`** *(GPU)* | Parakeet Vulkan | 8.0 s | **114 ms** | 193 ms | **4.2%** | N/A *(EU+RU)* | **Clean (no hallucination)** |
+| **`Sherpa SenseVoiceSmall (INT8)`** *(CPU `t=4`)* | Sherpa ONNX CPU | **0.8 s** | **234 ms** | **240 ms** | 0.0% *(EN)* | **2.4%** *(+KO/ZH)* | 1-char syllable *(gated by VAD)* |
+| **`Sherpa GigaAM-v4 (RU+EN)`** *(CPU `t=4`)* | Sherpa ONNX CPU | **0.7 s** | **311 ms** | **314 ms** | **4.2%** *(RU+EN)* | N/A *(RU+EN)* | **Clean (no hallucination)** |
+| **`Parakeet TDT 0.6B v3 (Q4_K)`** *(CPU)* | Parakeet CPU | **0.7 s** | 491 ms | 440 ms | **5.2%** | N/A *(EU+RU)* | **Clean (no hallucination)** |
 | `Parakeet TDT 0.6B v3 (Q8_0)` *(CPU)* | Parakeet CPU | **0.7 s** | 789 ms | 670 ms | **4.2%** | N/A *(EU+RU)* | **Clean (no hallucination)** |
 | `Parakeet TDT 0.6B v3 (Q4_K)` *(GPU)* | Parakeet Vulkan | 4.3 s | 130 ms | 633 ms\* | 5.2% | N/A *(EU+RU)* | **Clean (no hallucination)** |
-| **`Whisper Large-v3-Turbo (Q8_0)`** *(GPU, Greedy `beam=1`, Dynamic Ctx)* | Vulkan GPU | 1.4 s† | **172 ms** | **166 ms** | **6.2%** | **2.4%** | `Продолжение следует.` |
-| `Whisper Large-v3-Turbo (Q8_0)` *(GPU, `beam=1`, Full 30 s Ctx)* | Vulkan GPU | 1.5 s | 254 ms | 344 ms | 5.2% | **1.6%** | `Продолжение следует.` |
+| **`Whisper Large-v3-Turbo (Q8_0)`** *(GPU, Greedy `beam=1`, Dynamic Ctx)* | Vulkan GPU | 1.4 s† | **155 ms** | **166 ms** | **6.2%** | **2.4%** | `Продолжение следует.` |
+| `Whisper Large-v3-Turbo (Q8_0)` *(GPU, `beam=1`, Full 30 s Ctx)* | Vulkan GPU | 1.5 s | 258 ms | 344 ms | 5.2% | **1.6%** | `Продолжение следует.` |
 | `Whisper Large-v3-Turbo (Q8_0)` *(GPU, `beam=2`, Dynamic Ctx)* | Vulkan GPU | 1.4 s | 224 ms | 238 ms | 32.3% | 2.4% | `Продолжение следует.` |
 | `Whisper Large-v3-Turbo (Q8_0)` *(CPU, `beam=1`, Dynamic Ctx)* | CPU SIMD | 1.0 s | 4,121 ms | 4,367 ms | 13.5% | 2.4% | `Продолжение следует.` |
 | `Whisper Turbo Russian (Q8_0)` *(GPU, `beam=2`)* | Vulkan GPU | 2.7 s | 198 ms | 220 ms | 21.9% | 1.6% | `Ха-ху-ху-у-м.` |
 | **`Whisper Large-v3 Russian Podlodka (Q5_0)`** *(GPU, `beam=2`)* | Vulkan GPU | 18.7 s† | 490 ms | 517 ms | **4.2%** | **1.6%** | `Продолжение следует.` |
-| `Kotoba-Whisper v2.0 (Q5_0)` *(GPU, `beam=1`)* | Vulkan GPU | 1.8 s | 152 ms | 141 ms | N/A *(JA)* | 77.2% | `ごめん` |
-| `Qwen3-ASR 0.6B (Q8_0)` *(GPU)* | Qwen3-ASR GPU | 3.8 s | 272 ms | 273 ms | 9.4% | 6.4% | `Вот.` |
+| **`Qwen3-ASR 0.6B (Q8_0)`** *(GPU)* | Qwen3-ASR GPU | 3.8 s | 272 ms | 273 ms | 9.4% | 6.4% | `Вот.` |
 | `Qwen3-ASR 0.6B (Q8_0)` *(CPU)* | Qwen3-ASR CPU | 1.3 s | 1,330 ms | 1,300 ms | 10.4% | 6.4% | `Вот.` |
 | **`Qwen3-ASR 1.7B (Q8_0)`** *(GPU)* | Qwen3-ASR GPU | 6.4 s | 471 ms | 458 ms | 8.3% | 4.8% | `Нет.` |
 | `Gemma 4 E2B` Native Audio *(GPU + CPU mmproj)* | Gemma 4 Vulkan | 3.3 s | 1,041 ms | 2,949 ms\* | 7.3% | 6.0% | `Здравствуйте.` |
+| `Kotoba-Whisper v2.0 (Q5_0 / FP16)` *(Removed)* | Vulkan GPU | 1.8 s | 152 ms | 141 ms | N/A *(JA)* | **77.2%** | `ごめん` *(2–3× phrase loops)* |
 
 *\*Includes a one-time first-clip Vulkan shader compilation spike; steady-state latency is captured by the Median column. †First cold Vulkan shader cache build.*
 
 ### Key S2T Observations
-1. **Parakeet TDT 0.6B v3 leads on Russian, English, and European languages:**
-   - **Zero silence hallucinations:** The only tested architecture that returned clean empty output on the `2.5 s` room-noise trap across all quantizations and backends.
-   - **High Vulkan speed:** `112 ms` median (`152 ms` on long Russian poetry, `110 ms` on noisy English VRChat slang, `59 ms` on German) with `4.2%` EU+RU error rate.
-   - **Viable zero-VRAM CPU mode:** `Parakeet TDT 0.6B v3 (Q4_K)` averaged `440 ms` on CPU alone-nearly **10× faster than Whisper Turbo on CPU** (`4,367 ms`) and **3× faster than Qwen3-ASR 0.6B on CPU** (`1,300 ms`).
-   - **Backend pairing:** `Q8_0` is faster on Vulkan GPU (`112 ms` median), while `Q4_K` is faster on CPU (`440 ms` avg).
-   - **Language scope:** Supports 25 European languages plus Russian and Ukrainian; Japanese, Chinese, Korean, and non-European languages should use Whisper Large-v3-Turbo or Qwen3-ASR.
-2. **Greedy decoding (`beam=1`) is strictly better for 4-layer Whisper Turbo:**
-   - Under `beam=2`, 4-layer distilled Turbo decoders exhibited phrase-duplication loops on short utterances (`"Да, погнали!"` → `"Да, да, погнали. Да, погнали."`) and trailing hallucinations on Korean, raising EU+RU error rate from `6.2%` to `32.3%`. Full 32-layer models (`Whisper Large-v3`, `Podlodka`) handled `beam=2` without duplication (`4.2%` error). VRC-RTT automatically clamps Turbo and Kotoba decoders to Greedy (`beam=1`).
-3. **Dynamic Audio Context (`dynamic_audio_ctx`) halves Whisper latency:**
-   - Trimming Whisper's fixed 30-second encoder window to utterance-length buckets cut average GPU latency from `344 ms` to `166 ms` with minimal accuracy trade-off (`6.2%` vs. `5.2%`).
-4. **Japanese recognition reliability:**
-   - `Kotoba-Whisper v2.0 (Q5_0)` occasionally looped trailing clauses on casual speech. `Whisper Large-v3-Turbo (Q8_0)` (`2.4%` JA error, `172 ms`) and `Qwen3-ASR 1.7B` (`4.8%` JA error) produced clean, non-repeating transcripts.
-5. **Single-pass Audio-LLM speech translation (`Gemma 4 E2B`):**
-   - Direct audio-to-translation (without a separate text translator) completed in `~960–970 ms` per utterance with natural phrasing, though dedicated S2T + dedicated MT remains faster (`~420–550 ms` combined) and enforces user glossary entries strictly.
+1. **Parakeet TDT 0.6B v3 leads on GPU for 25 European languages + Russian + Ukrainian:**
+   - **Zero silence hallucinations** across all quantizations and backends, `114 ms` median on Vulkan GPU (`4.2%` err), and frees the CPU completely for Local TTS (see Section 5).
+2. **Sherpa-ONNX CPU ASR (`SenseVoiceSmall`, `GigaAM-v4`, `Moonshine v2`) dominates zero-VRAM CPU mode:**
+   - **`SenseVoiceSmall INT8`** (`234 ms` median on CPU, **0 VRAM**) matched `Whisper Large-v3-Turbo` GPU accuracy on Japanese (`2.4%` err) and Korean while running **17× faster than Whisper Turbo on CPU**.
+   - **`GigaAM-v4 RU+EN`** (`311 ms` median on CPU, **0 VRAM**) matched `Parakeet Q8` GPU accuracy (`4.2%` err) with **zero silence hallucinations**.
+3. **Greedy decoding (`beam=1`) + Dynamic Audio Context (`dynamic_audio_ctx = true`) are essential for Whisper Turbo:**
+   - `beam=2` causes phrase-duplication loops on 4-layer Turbo decoders (`32.3%` error vs. `6.2%` at `beam=1`); VRC-RTT clamps Turbo decoders to Greedy automatically.
+   - Enabling `whisper_dynamic_ctx` (now **on by default**) cuts Whisper Turbo GPU median latency by **40%** (`258 ms` → `155 ms`) with zero looping.
+4. **Why `Kotoba-Whisper v2.0` was removed:**
+   - Exhibited `77.2%` Japanese error rate due to 2–3× trailing clause loops and phantom `"ごめん"` hallucinations on fan noise. Replaced by `Whisper Large-v3-Turbo` (GPU), `SenseVoiceSmall INT8` / `Moonshine v2` (CPU), and `Qwen3-ASR` (GPU).
 
 ---
 
-## 2. Offline Translation (GGUF) Evaluation
+## 2. Voice Activity Detection (VAD) & Neural Denoiser Evaluation
+
+Evaluated across the full 17-clip suite (~115 s total audio, `16 kHz` mono) through VRC-RTT's native VAD & GTCRN pipelines:
+
+| Component | Threads | Avg Time / Clip | Real-Time Factor (RTF) | Noise Trap False Positives | Recommendation |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`Silero VAD v6.2.0`** *(GGML)* | 1 | **23.9 ms** | **0.0035×** | **0.00** *(0 frames)* | **Best default** - faster & cleaner on room-fan noise than TEN VAD. |
+| `TEN VAD` *(Sherpa-ONNX)* | 1 | 40.3 ms | 0.0059× | 0.21 *(21% of noise frames)* | Optional 16 ms hop alternative; requires higher threshold on noisy mics. |
+| **`GTCRN Neural Denoiser`** *(ONNX)* | **1** | **505.0 ms** | **0.074×** | N/A *(denoiser)* | **Optimal at 1 thread** - faster and half the CPU of 2 threads; enable only for loud fans/keyboards. |
+| `GTCRN Neural Denoiser` *(ONNX)* | 2 | 530.0 ms | 0.078× | N/A *(denoiser)* | Thread overhead slightly slows inference; VRC-RTT pins GTCRN to `1` thread. |
+
+---
+
+## 3. Translation Evaluation (Local GGUF & Cloud APIs)
 
 ### Methodology & Text Suite (14 Cases + 5 Glossary Terms)
-Each local translation model was evaluated through `llama-server` across 14 conversational VRChat sentences spanning **RU↔JA**, **EN↔JA**, **RU→EN**, **ZH→EN**, **KO→EN**, **DE→EN** (gaming slang `laggt`), **TH→EN**, and **VI→EN**, testing tone presets (`casual`, `polite`, `easy_ja`, `match`), short interjections, and glossary adherence (`фуллтрек → フルトラ / FBT`, `осато ↔ お砂糖`, `инстанс → インスタンス`).
+Evaluated across 14 conversational VRChat sentences spanning **RU↔JA**, **EN↔JA**, **RU→EN**, **ZH→EN**, **KO→EN**, **DE→EN** (gaming slang `laggt`), **TH→EN**, and **VI→EN**, testing tone presets (`casual`, `polite`, `easy_ja`, `match`), short interjections, and glossary adherence (`фуллтрек → フルトラ / FBT`, `осато ↔ お砂糖`, `инстанс → インスタンス`).
+
+### Local GGUF & Cloud Results Summary
+
+| Model / Provider & Configuration | Backend / Size | TTFT | Early `T:` (`line1`) | Total p50 | Total p95 | Glossary | Key Characteristics |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |
+| **`PLaMo 3 Translate 0.8B (Q4_K_M)`** *(GPU)* | Vulkan · 547 MB | 28 ms | - | **105 ms** | **272 ms** | **3/3** | Lowest GPU latency; 53 langs, strong EN/RU↔JA. |
+| **`PLaMo 3 Translate 2B (Q4_K_M)`** *(GPU)* | Vulkan · 1.68 GB | 45 ms | - | **258–310 ms** | 681 ms | **3/3** | Top Japanese nuance + 53-language dedicated MT. |
+| **`HY-MT3 1.8B (Q4_K_M)`** *(GPU, `temp=0.10`)* | Vulkan · 1.26 GB | **39 ms** | - | **350 ms** | **560 ms** | **3/3** | **Best all-round offline MT (102 langs)**, strict glossary & gaming terms. |
+| **`Gemma 4 E2B IT (Q4_0)`** *(GPU, Back-check OFF)* | Vulkan · 2.65 GB | 95 ms | - | **385 ms** | 510 ms | 2/3 | **Most natural colloquial slang across 140+ languages.** |
+| **`Gemma 4 E2B IT (Q4_0)`** *(GPU, Back-check ON)* | Vulkan · 2.65 GB | 100 ms | **409 ms** | 770 ms | 1,632 ms | 2/3 | Early `T:` streaming dispatches OSC & TTS **361 ms sooner** (`-47%`). |
+| `HY-MT3 1.8B (Q8_0)` *(GPU)* | Vulkan · 1.78 GB | 44 ms | - | 432 ms | 650 ms | **3/3** | Higher-precision 8-bit dedicated MT (102 langs). |
+| `Tiny Aya Global 3.35B (Q4_K_M)` *(GPU)* | Vulkan · 2.00 GB | 78 ms | - | 540 ms | 971 ms | 2/3 | Strong on TH, VI, AR, HI, HE & EU/CJK (70+ langs). |
+| **`PLaMo 3 Translate 0.8B (Q4_K_M)`** *(CPU)* | CPU · 547 MB | - | - | **588 ms** | 1,371 ms | **3/3** | **Fastest sub-second 0-VRAM CPU translator.** |
+| `HY-MT3 1.8B (Q4_K_M)` *(CPU)* | CPU · 1.26 GB | - | - | 2,022 ms | 3,466 ms | **3/3** | Reliable 0-VRAM 102-language fallback. |
+| **`Google Translate (Free)`** *(Cloud)* | HTTPS · 0 VRAM | - | - | 1,026 ms | 1,450 ms | 0/3 | Zero setup, 100+ langs; no glossary/slang control. |
+| **`OpenCode qwen3.8-flash`** *(Cloud, BC OFF)* | HTTPS · 0 VRAM | 890 ms | - | **1,431 ms** | 1,980 ms | **3/3** | **Recommended OpenCode default** - 3.1× faster than DeepSeek. |
+| **`OpenCode qwen3.8-flash`** *(Cloud, BC ON)* | HTTPS · 0 VRAM | 949 ms | **1,268 ms** | 1,521 ms | 2,370 ms | **3/3** | 14/14 reliable; early `T:` saves **254 ms p50** (`333 ms` avg). |
+| `OpenCode claude-haiku-5-5` *(Cloud, BC ON)* | HTTPS · 0 VRAM | 711 ms | **931 ms** | 1,112 ms | 1,854 ms | 2/3 | Fastest OpenCode TTFT; occasional empty replies on Japanese slang (12/14). |
+| `OpenCode deepseek-v4.1-flash` *(Cloud, BC ON)* | HTTPS · 0 VRAM | 3,598 ms | - | **4,688 ms** | **5,845 ms** | 3/3 | **Slowest tested** - frequently exceeded 4 s timeout; avoid for real-time VRChat. |
+
+### Vulkan vs. CUDA 12.4 (`llama-server` on RTX 4060)
+
+| Local Translator Model | Vulkan Backend (`38 MB`, Cross-Vendor) | CUDA 12.4 Backend (`766 MB`, NVIDIA-Only) | Winner |
+| :--- | ---: | ---: | :--- |
+| `HY-MT3 1.8B (Q4_K_M)` | **415 ms** avg (`423 ms` med) | 416 ms avg (`440 ms` med) | **Vulkan** *(tie / lower median)* |
+| `Gemma 4 E2B IT (Q4_0)` | **363 ms** avg (`354 ms` med) | 389 ms avg (`375 ms` med) | **Vulkan** *(7% faster, 20× smaller)* |
+
+> **Takeaway:** On RTX 4060 at short VRChat utterance lengths (`10–40` tokens), **`llama-server` Vulkan matches or beats CUDA 12.4** while downloading 20× less data and working identically on NVIDIA, AMD, and Intel GPUs.
+
+### Key Translation Observations
+- **Early `T:` Streaming Dispatch (`show_back_check = true`):** Previously, enabling back-check forced VRChat OSC and TTS to wait for line 2 (`C: ...`) to finish generating-nearly doubling local latency (`385 ms` → `770 ms` on Gemma 4 E2B). VRC-RTT now dispatches OSC and TTS the instant line 1 (`T: ...`) ends (`409 ms` on Gemma 4 E2B, `1,268 ms` on `qwen3.8-flash`), cutting perceived latency by **250–460 ms** while still streaming the back-check into the UI.
+- **HY-MT3 Sampling Tuning:** Lowering HY-MT3 temperature from `0.25` → `0.10` (`repeat_penalty` `1.08` → `1.05`) raised `HY-MT3 1.8B Q4` glossary compliance from `2/3` to **`3/3` (100%)** with zero latency cost.
+- **Cloud Provider Selection:** On OpenCode Go, switching from `deepseek-v4.1-flash` (`4,688 ms` p50) to **`qwen3.8-flash`** (`1,268 ms` early `T:`) cuts translation time by **3.4 s per message**.
+
+---
+
+## 4. Local Neural TTS Evaluation (`Sherpa-ONNX v2.0.3` CPU)
+
+### Methodology & Multilingual Suite (15 Cases across 9 Languages)
+Evaluated across short and multi-sentence conversational utterances in **EN, RU, JA, KO, ZH, DE, FR, ES, and TH** using VRC-RTT's streaming synthesis pipeline (`SherpaTtsEngine::synthesize_streaming`, 1-pole DC blocker + `0.985` soft-knee limiter, decoupled playback thread with warm `HWAVEOUT`).
 
 ### Results Summary
 
-| Model & Configuration | File Size | Load | Avg | p50 | p95 | Glossary | Key Characteristics |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
-| **`PLaMo 3 Translate 0.8B (Q4_K_M)`** *(GPU)* | 547 MB | 4.6 s | **124 ms** | **106 ms** | **272 ms** | **3/3** | Lowest GPU latency; strong EN/RU↔JA baseline. |
-| **`PLaMo 3 Translate 0.8B (Q4_K_M)`** *(CPU)* | 547 MB | 2.2 s | **666 ms** | **588 ms** | 1,371 ms | **3/3** | **Fastest sub-second 0-VRAM CPU translator.** |
-| **`PLaMo 3 Translate 2B (Q4_K_M)`** *(GPU)* | 1.68 GB | 7.2 s | **308 ms** | **258 ms** | 681 ms | **3/3** | **Top Japanese nuance & strong 53-language dedicated MT** (also handled Thai & Vietnamese cleanly). |
-| `PLaMo 3 Translate 2B (Q4_K_M)` *(CPU)* | 1.68 GB | 2.5 s | 1,931 ms | 1,657 ms | 4,134 ms | **3/3** | High quality on CPU at ~1.9 s latency. |
-| **`HY-MT3 1.8B (Q4_K_M)`** *(GPU, Low-Lag)* | 1.26 GB | 2.8 s | **323 ms** | 340 ms | **505 ms** | **3/3** | **30% faster than HY-MT1.5**, covers 102 languages, preserves gaming terms (`AFK`, `BOOTH`, `ポータル`). |
-| `HY-MT3 1.8B (Q4_K_M)` *(CPU)* | 1.26 GB | 1.3 s | 2,120 ms | 2,022 ms | 3,466 ms | **3/3** | Reliable 0-VRAM fallback. |
-| `HY-MT1.5 1.8B (Q4_K_M)` *(GPU, `lowlag=0`)* | 1.06 GB | 1.7 s | 310 ms | 376 ms | 468 ms | **3/3** | Disabling micro-batching cuts latency ~32% vs. `lowlag=1`. |
-| `HY-MT1.5 1.8B (Q4_K_M)` *(GPU, `lowlag=1`)* | 1.06 GB | 4.0 s | 457 ms | 379 ms | 2,262 ms | **3/3** | Superseded by `HY-MT3 1.8B`. |
-| `HY-MT1.5 1.8B (Q4_K_M)` *(CPU)* | 1.06 GB | 1.1 s | 2,083 ms | 2,368 ms | 3,038 ms | **3/3** | - |
-| **`Gemma 4 E2B IT (Q4_0)`** *(GPU)* | 2.65 GB | 10.3 s | 1,091 ms\* | **353 ms** | 10.5 s\* | 1–2/3 | **Most natural conversational tone & gaming slang** (`laggt`, Vietnamese, Japanese keigo & casual speech). |
-| `Gemma 4 E2B IT (Q4_0)` *(CPU)* | 2.65 GB | 1.7 s | 2,065 ms | 2,174 ms | 2,748 ms | 2/3 | Matches 1.8B CPU speed despite larger footprint. |
-| **`Tiny Aya Global 3.35B (Q4_K_M)`** *(GPU)* | 2.00 GB | 4.3 s | 485 ms | 460 ms | 971 ms | 2/3 | Strong across 70+ languages (handled German `laggt`, Thai, Vietnamese well); softer glossary adherence. |
-| `Tiny Aya Global 3.35B (Q4_K_M)` *(CPU)* | 2.00 GB | 2.0 s | 3,295 ms | 3,594 ms | 4,317 ms | 1/3 | Best used with GPU offload. |
-| `LFM2-350M-ENJP-MT (Q8_0)` *(Excluded)* | 362 MB | 1.6 s | 280 ms | 118 ms | 894 ms | 0/3 | Excluded from catalog: hallucinated on EN↔JA slang and trailed `PLaMo 3 0.8B` in both speed and accuracy. |
+| Model & Settings | Languages & Voices | Sample Rate | Load | Avg TTFA | Avg Total | RTF | Clipped Samples | Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`Piper XiaoYa (FP32)`** (`t=4`) | ZH · 1 F | 22.05 kHz | 1.69 s | **64 ms** | **289 ms** | **0.074×** | **0** | **Instantaneous Mandarin TTS** (`-83.7%` TTFA via streaming chunks). |
+| **`Meta MMS Thai (VITS)`** (`t=4`) | TH · 1 | 16 kHz | 1.18 s | **608 ms** | **608 ms** | **0.210×** | **0** | Native zero-espeak offline Thai TTS (fills Supertonic 3 Thai gap). |
+| **`Supertonic 3 (INT8)`** (`t=4, steps=5`, default) | **24+ langs** · 10 (5F/5M) | **44.1 kHz** | 1.21 s | **757 ms** | 1,117 ms | **0.222×** | **0** | **Best all-in-one multilingual TTS**; sentence streaming cuts multi-sentence TTFA by **34–66%**. |
+| `Supertonic 3 (INT8)` (`t=4, steps=4`) | 24+ langs · 10 | 44.1 kHz | 1.21 s | **640 ms** | 948 ms | 0.191× | **0** | Faster low-lag option; soft-knee limiter eliminates clipping (`0` vs. `37` before). |
+| `Supertonic 3 (INT8)` (`t=4, steps=3`) | 24+ langs · 10 | 44.1 kHz | 1.29 s | **490 ms** | 725 ms | 0.146× | **0** | Max-speed flow mode (`0` clipped vs. `373` before). |
+| `Supertonic 3 (INT8)` (`t=4, steps=2`) | 24+ langs · 10 | 44.1 kHz | 1.16 s | **357 ms** | 528 ms | 0.106× | **0** | Draft/ultra-fast flow mode (`0` clipped vs. `856` before; softer treble). |
+| `Supertonic 3 (INT8)` (`t=2, steps=5`, legacy) | 24+ langs · 10 | 44.1 kHz | 1.20 s | 1,206 ms | 1,206 ms | 0.209× | 0 | Old default (`t=2`, no streaming): **59% slower TTFA** than optimized default. |
+| `Supertonic 3 (INT8)` (`t=1, steps=5`) | 24+ langs · 10 | 44.1 kHz | 1.20 s | 2,009 ms | 2,009 ms | 0.351× | 0 | Under-threaded; avoid. |
+| **`Kokoro v1.1 (FP32)`** (`t=4`) | ZH + EN · **103 voices** | 24 kHz | 3.70 s | **1,005 ms** | 1,633 ms | 0.506× | **0** | **2.64× faster TTFA** vs. legacy `t=2` non-streaming (`2,655 ms`). |
+| `Kokoro v1.1 (FP32)` (`t=2`, legacy) | ZH + EN · 103 voices | 24 kHz | 3.65 s | 2,655 ms | 2,655 ms | 0.790× | 0 | Too slow at 2 threads; always use **4+ threads** for Kokoro. |
+| `Kokoro v1.1 (INT8)` *(Excluded)* (`t=4`) | ZH + EN · 103 voices | 24 kHz | 3.71 s | 3,394 ms | **5,400 ms** | **1.713×** | 0 | **3.3× slower than FP32 on x86 AVX2** (slower than real-time); excluded. |
+| `Piper -fp16` / espeak-ng Piper *(Excluded)* | - | - | - | FAIL | FAIL | - | - | `sherpa-onnx >= v2.0.0` removed GPL `espeak-ng`, and `-fp16` VITS fails ONNX CPU Cast type validation. |
 
-*\*Single first-request Vulkan compile spike (`10.5 s`); subsequent utterances averaged `353 ms` (`271–476 ms`).*
-
-### Key Translation Observations
-- **Dedicated MT vs. General Chat Models:** Dedicated translation models (`PLaMo 3 Translate`, `HY-MT3 1.8B`) achieved **100% (3/3) glossary compliance** and stayed strictly on task with zero chatter. General chat models (`Gemma 4 E2B`, `Tiny Aya Global`) outperformed dedicated MT on colloquial European gaming slang (such as German `hier laggt es total` → `"it's totally lagging here"`) and conversational tone adaptation, at the cost of softer glossary enforcement.
-- **HY-MT3 vs. HY-MT1.5:** `HY-MT3 1.8B` reduced p95 latency from `2,262 ms` to `505 ms`, expanded coverage from 33 to 102 languages, and preserved VRChat/gaming terminology (`AFK`, `BOOTH`, `ポータル`, `インスタンス`, `キャリブレーション`) that `HY-MT1.5` frequently dropped or mistranslated.
-- **Performance Profile Trade-Off:** Enabling `low_lag_microbatch` (default in Balanced / Low-Lag profiles) protects VRChat frame pacing at a ~30% local LLM latency cost (`457 ms` vs. `310 ms` on `HY-MT1.5`).
+### Key TTS Observations
+1. **Default `tts_sherpa_threads = 4` + Streaming Synthesis cuts TTS wait dramatically:**
+   - **Supertonic 3** dropped from `1,206 ms` → **`757 ms` avg TTFA** (`488–618 ms` on multi-sentence ES/DE/FR/KO!).
+   - **Kokoro v1.1 FP32** dropped from `2,655 ms` → **`1,005 ms` avg TTFA** (`-62%`).
+   - **Piper XiaoYa FP32** reaches **`64 ms` TTFA** on Mandarin Chinese!
+   - Increasing Supertonic 3 past 4 threads (`t=6`: `1,218 ms`) adds ONNX thread-sync overhead on 6-core CPUs-**4 threads is the empirical sweet spot**.
+2. **Decoupled Playback Thread + Warm `HWAVEOUT`:**
+   - Synthesizing utterance #2 now runs concurrently while utterance #1 plays, eliminating inter-utterance gaps and removing the old 20 ms polling loop via `CALLBACK_EVENT`.
+3. **Zero Clipping at Low Flow Steps:**
+   - A `0.92` knee / `0.985` ceiling soft-knee limiter guarantees **`0` clipped samples** even at `flow_steps = 2..4`.
 
 ---
 
-## 3. Recommended Local Presets by Hardware Tier
+## 5. Concurrent ASR + TTS CPU Contention
 
-| Target Profile | Mic S2T | VRChat Peer S2T | Translator | Typical End-to-End |
-| :--- | :--- | :--- | :--- | :--- |
-| **Dedicated GPU (6+ GB VRAM) - EU/RU ↔ JA** | `Parakeet TDT 0.6B v3 (Q8_0)` *(Vulkan)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, Greedy)* | `PLaMo 3 Translate 2B` *(or `Gemma 4 E2B` for slang/tone)* | **~420–520 ms** |
-| **Zero-VRAM / Max VRChat FPS (Pure CPU)** | `Parakeet TDT 0.6B v3 (Q4_K)` *(CPU)* | `Parakeet Q4_K` *(EU/RU)* or `Whisper Small` *(CJK)* | `PLaMo 3 Translate 0.8B` *(CPU)* or Cloud API | **~1.1 s offline / ~0.7 s hybrid** |
-| **General 30-Language Offline (GPU)** | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, Greedy)* | Shared with Mic | `HY-MT3 1.8B (Q4_K_M)` *(strict glossary)* or `Gemma 4 E2B` | **~500–550 ms** |
+Measured with simultaneous continuous ASR inference and Local CPU TTS synthesis on a 6-core / 12-thread CPU (Ryzen 5 5500) + RTX 4060:
+
+| Active Pair (ASR + TTS) | ASR Solo | ASR Under TTS | ASR Slowdown | TTS Solo | TTS Under ASR | TTS Slowdown | Verdict |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`Parakeet Q8 (Vulkan GPU)` + `Supertonic 3 (CPU t=4)`** | **82 ms** | **96 ms** | **1.17×** | **1,412 ms** | **1,467 ms** | **1.04×** | **Optimal - zero meaningful contention** |
+| `GigaAM-v4 (CPU t=4)` + `Supertonic 3 (CPU t=2)` | 355 ms | 472 ms | 1.33× | 1,433 ms | 2,238 ms | 1.56× | Noticeable CPU contention |
+| `GigaAM-v4 (CPU t=4)` + `Kokoro v1.1 FP32 (CPU t=2)` | 355 ms | 457 ms | 1.29× | 4,230 ms | **5,738 ms** | 1.36× | Severe latency - avoid CPU ASR + Kokoro |
+
+> **Golden Rule when Local TTS is Enabled:** Keep **S2T on GPU** (`Parakeet TDT 0.6B v3 Q8` or `Whisper Large-v3-Turbo Q8`) so **CPU cores remain free for Sherpa-ONNX TTS**. Putting both ASR and TTS on CPU inflates TTS latency by **36–56%**.
+
+---
+
+## 6. Recommended Global Multilingual Presets by Hardware Tier
+
+| Target Profile | Mic S2T | VRChat Peer S2T | Translator | Local TTS (Optional) | Typical Latency (Chatbox / First Audio) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Best Overall GPU (6+ GB VRAM · All 30+ Langs)** | `Parakeet TDT 0.6B v3 (Q8_0)` *(EU/RU)* or `Whisper Turbo (Q8_0)` *(CJK/Global)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, `dynctx=on`)* | `HY-MT3 1.8B (Q4_K_M)` *(102 langs, 3/3 glossary)* or `Gemma 4 E2B` *(best slang)* | `Supertonic 3` (`t=4, s=5`) · `Piper ZH FP32` *(ZH)* · `MMS Thai` *(TH)* | **~500 ms chatbox / ~1.1 s first voice** |
+| **Dedicated GPU · Japanese Specialist** | `Parakeet Q8` *(EU/RU)* / `Whisper Turbo Q8` *(Global)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, Greedy)* | `PLaMo 3 Translate 2B` *(GPU)* | `Supertonic 3` (`t=4, s=5`) or `VOICEVOX` *(JA)* | **~420 ms chatbox / ~1.0 s first voice** |
+| **Cloud AI + Local GPU S2T (Low VRAM / Best Tone)** | `Parakeet Q8` or `Whisper Turbo Q5` *(GPU)* | Shared with Mic | `OpenCode qwen3.8-flash` or `DashScope qwen-mt-flash` | `Supertonic 3` (`t=4, s=5`) | **~1.4 s chatbox / ~2.0 s first voice** |
+| **Zero-VRAM / Max VRChat FPS (Pure CPU)** | `GigaAM-v4` *(RU+EN)* · `SenseVoiceSmall` *(CJK+EN)* · `Parakeet Q4_K` *(EU)* | `SenseVoiceSmall INT8` *(CJK+EN)* or `Parakeet Q4_K` *(EU)* | `PLaMo 3 0.8B` *(CPU, 588 ms)* or Cloud API | `Supertonic 3` (`t=2..4, s=4`) or Windows TTS | **~0.9–1.1 s chatbox / ~1.7 s first voice** |

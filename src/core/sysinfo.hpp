@@ -42,7 +42,7 @@ struct SystemInfo {
 
     HardwareTier recommended_tier{HardwareTier::cpu_light};
     std::string  recommended_whisper_id{"whisper-small-q5_1"};
-    std::string  recommended_llm_id{"hymt-1.8b-q4"};
+    std::string  recommended_llm_id{"hymt3-1.8b-q4"};
 };
 
 [[nodiscard]] SystemInfo      probe_system_info();

@@ -90,9 +90,14 @@ struct PipelineSnapshot {
     int           osc_active_send_port{9000};
     int           osc_active_recv_port{9001};
     std::string   osc_query_summary;
-    bool          tts_speaking{};
-    std::string   tts_error;
-    bool          vrchat_running{};
+    bool                     tts_speaking{};
+    std::string              tts_error;
+    std::string              tts_backend_label;
+    bool                     tts_local_loaded{};
+    bool                     tts_sidecar_running{};
+    bool                     tts_passthrough_active{};
+    std::vector<std::string> tts_sherpa_speakers;
+    bool                     vrchat_running{};
     core::LiveMemoryStats live_mem{};
     std::size_t   active_downloads{};
 
@@ -175,12 +180,16 @@ public:
     [[nodiscard]] OpenCodeModelsState custom_models_snapshot() const;
     void test_tts(std::string sample_text, std::string lang_code);
     void stop_tts();
+    void toggle_tts_passthrough();
+    void stop_tts_sidecar();
     void clear_translation_cache();
     [[nodiscard]] std::string         take_voice_draft();
     void clear_history();
 
     // Safely unloads model if active, then deletes it via ModelManager.
     bool delete_model_safely(std::string_view id, std::string* err_out = nullptr);
+    // Unloads all Sherpa-ONNX instances and frees sherpa-onnx-c-api.dll so runtime files can be upgraded.
+    void unload_sherpa_runtime();
 
     [[nodiscard]] PipelineSnapshot  snapshot() const;
     [[nodiscard]] core::SystemInfo  sysinfo() const;
@@ -228,6 +237,7 @@ private:
                                 const std::string& peer_asr_id,
                                 const std::string& mic_lang,
                                 const std::string& peer_lang,
+                                bool               peer_auto_detect,
                                 bool               use_gpu,
                                 int                gpu_device,
                                 int                cpu_threads,
@@ -243,6 +253,8 @@ private:
                                 std::string              source_lang_override = {});
     void spawn_translate_worker(std::function<void()> fn);
     void dispatch_raw_target_to_osc(std::string text);
+    void unload_sherpa_locked();
+    void configure_tts();
     void enqueue_asr(AsrJob job);
     void push_wake();
 
@@ -288,6 +300,7 @@ private:
     std::atomic<bool>         stop_req_{false};
     std::atomic<bool>         vrchat_muted_{false};
     std::atomic<bool>         ptt_down_{false};
+    bool                      tts_passthrough_prev_{false};
     std::atomic<bool>         peer_speaking_atomic_{false};
     std::atomic<std::int64_t> last_peer_voice_ms_{0};
     std::atomic<float>        last_peer_rms_{0.0f};
@@ -312,6 +325,7 @@ private:
     std::string             pending_peer_asr_id_;
     std::string             pending_mic_lang_;
     std::string             pending_peer_lang_;
+    bool                    pending_peer_auto_detect_{false};
     bool                    pending_use_gpu_{true};
     int                     pending_gpu_device_{-1};
     int                     pending_cpu_threads_{4};

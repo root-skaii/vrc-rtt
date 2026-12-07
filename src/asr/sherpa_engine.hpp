@@ -24,14 +24,34 @@ enum class SherpaAsrKind : std::uint8_t {
 [[nodiscard]] std::string find_sherpa_dll_in_dir(std::string_view runtime_dir);
 
 // Releases the loaded `sherpa-onnx-c-api.dll` module so Windows allows deleting or updating `sherpa-runtime`.
-// Caller must unload all SherpaTenVadInstance, SherpaGtcrnDenoiser, and SherpaAsrEngine instances first.
+// Caller must unload all SherpaTenVadInstance, SherpaGtcrnDenoiser, SherpaAsrEngine, and SherpaTtsEngine instances first.
 void unload_sherpa_runtime_dll() noexcept;
+
+struct SherpaTtsApi {
+    const void* (*create_tts)(const void* config){};
+    void (*destroy_tts)(const void* tts){};
+    std::int32_t (*sample_rate)(const void* tts){};
+    std::int32_t (*num_speakers)(const void* tts){};
+    const void* (*generate_with_config)(const void* tts,
+                                        const char* text,
+                                        const void* gen_cfg,
+                                        void*       callback,
+                                        void*       arg){};
+    void (*destroy_audio)(const void* audio){};
+};
+
+// Loads (if needed) sherpa-onnx-c-api.dll and resolves OfflineTts C API entry points.
+[[nodiscard]] bool acquire_sherpa_tts_api(std::string_view dll_path, SherpaTtsApi& out, std::string* err_out = nullptr);
 
 // Classifies a Sherpa-ONNX ASR model ID into its model architecture family.
 [[nodiscard]] SherpaAsrKind classify_sherpa_asr_id(std::string_view model_id) noexcept;
 
 // Normalizes a SenseVoice language label (e.g. "<|ja|>", "zh", "yue") to VRC-RTT ISO 639-1 code.
 [[nodiscard]] std::string normalize_sherpa_lang_code(std::string_view raw_lang);
+
+// Maps a VRC-RTT ISO language code to SenseVoice's recognizer `language` config
+// ("zh", "ja", "ko", "en", "yue", or "auto" for auto-detect / unsupported codes).
+[[nodiscard]] std::string_view normalize_sensevoice_lang(std::string_view iso_code) noexcept;
 
 // Lightweight CPU-side TEN VAD instance backed by dynamically loaded `sherpa-onnx-c-api.dll`.
 // Uses 16 ms frames (256 samples @ 16 kHz) with lower CPU RTF and faster speech-end detection than Silero VAD.
@@ -94,7 +114,8 @@ public:
                                   std::string_view model_dir,
                                   std::string_view model_id,
                                   int              n_threads = 4,
-                                  std::string*     err_out   = nullptr);
+                                  std::string*     err_out   = nullptr,
+                                  std::string_view language  = "auto");
     void unload_model();
 
     [[nodiscard]] bool        is_model_loaded() const noexcept { return model_loaded_.load(std::memory_order_acquire); }
@@ -112,6 +133,7 @@ private:
     SherpaAsrKind      kind_{SherpaAsrKind::unknown};
     std::string        model_dir_;
     std::string        model_id_;
+    std::string        loaded_lang_;
     const void*        rec_{nullptr};
 };
 

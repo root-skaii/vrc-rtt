@@ -77,6 +77,8 @@ struct LanguagePairProfile {
     std::string   mic_asr_id;
     std::string   peer_asr_id;
     std::string   tts_voice;
+    int           tts_provider{-1}; // -1 = inherit global TTS provider, >=0 = per-pair override
+    std::string   tts_model_id;     // Optional per-pair Sherpa TTS model override
 };
 
 [[nodiscard]] std::vector<LanguagePreset> parse_language_presets(std::string_view csv);
@@ -134,7 +136,7 @@ struct Settings {
     std::string active_vad_id{"silero-vad-v6"};
     bool        whisper_use_gpu{true};
     int         whisper_gpu_device{-1};     // -1 = Auto (default GPU), >= 0 = specific Vulkan GPU / iGPU index
-    bool        whisper_dynamic_ctx{false}; // Optional: trims Whisper 30s audio_ctx (~1.9x faster, may repeat on short clips)
+    bool        whisper_dynamic_ctx{true};  // Trims Whisper 30s audio_ctx to utterance length (~40% faster GPU, safe with greedy beam=1)
     int         whisper_beam_size{1};       // 1 = Fast Greedy (best for Turbo), 2-3 = Beam Search (full 24/32-layer models)
     bool        asr_rolling_context{false}; // Optional: feeds recent speech into Whisper initial_prompt (may skip repeated openings)
     int         whisper_threads{4};
@@ -188,15 +190,31 @@ struct Settings {
     ChatboxFormat chatbox_format{ChatboxFormat::target_only};
 
     // Optional TTS Readback
-    int         tts_provider{0};  // 0=Off, 1=Windows Natural/SAPI, 2=VOICEVOX, 3=Kokoro/OpenAI TTS
+    int         tts_provider{0};  // 0=Off, 1=Windows Voice, 2=VOICEVOX, 3=Kokoro/OpenAI TTS, 4=Local Sherpa TTS
     int         tts_direction{0}; // 0=Incoming (VRChat->Me), 1=Outgoing (Me->VRChat), 2=Both
-    std::string tts_voice;        // Empty = auto match language
+    int         tts_setup_mode{0}; // 0=Auto (Simple), 1=Custom (Advanced)
+    std::string tts_voice;        // Empty = auto match language / speaker 0
     std::string tts_openai_url{"http://127.0.0.1:8880/v1"};
     std::string tts_openai_model{"kokoro"};
     std::string tts_voicevox_url{"http://127.0.0.1:50021"};
     std::string tts_output_device; // Empty = System Default Audio Output
     float       tts_volume{0.85f};
     float       tts_speed{1.0f};
+    std::string tts_sherpa_model_id; // Empty = auto resolve installed Sherpa TTS model for language
+    int         tts_sherpa_threads{4};
+    int         tts_sherpa_steps{5};
+    float       tts_sherpa_silence_scale{0.2f};
+    std::string tts_ref_audio_path; // Optional WAV reference for cloning models
+    std::string tts_ref_text;
+    bool        tts_wait_for_peer_silence{true};
+    bool        tts_mic_passthrough{false};
+    bool        tts_passthrough_hotkey_enabled{false};
+    strata::key_chord tts_passthrough_chord{strata::key::f9, false, false, false};
+    bool        tts_sidecar_enabled{false};
+    std::string tts_sidecar_exe;
+    std::string tts_sidecar_args;
+    std::string tts_sidecar_health_url;
+    int         tts_sidecar_idle_unload_min{5};
 
     // Logging & Privacy
     bool file_log_enabled{true};
@@ -208,6 +226,7 @@ struct Settings {
     void save_current_pair_profile();
     bool apply_pair_profile(std::string_view my_lang, std::string_view target_lang);
     void scrub_deleted_asr_model(std::string_view deleted_id);
+    void scrub_deleted_tts_model(std::string_view deleted_id);
 
     bool load(std::string_view path);
     bool save(std::string_view path) const;
