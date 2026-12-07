@@ -18,6 +18,6 @@ jobs:
       - name: Configure & Build (No-Vulkan CI selftest)
         run: |
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DVRCRTT_ENABLE_VULKAN=OFF -DVRCRTT_BUILD_WHISPER=OFF -DVRCRTT_LTO=OFF
-          cmake --build build/ci --target vrc_rtt_selftest vrc-rtt
+          cmake --build build/ci --target vrc_rtt_selftest vrc_rtt_ui_lint vrc-rtt
       - name: Run headless self-tests
         run: ctest --test-dir build/ci --output-on-failure
