@@ -4,6 +4,7 @@
 #include "core/settings.hpp"
 #include "pipeline/coordinator.hpp"
 #include "platform/hud_window.hpp"
+#include "platform/vr_overlay.hpp"
 #include "platform/window.hpp"
 #include "strata/themes.hpp"
 #include "ui/fonts.hpp"
@@ -12,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -325,40 +327,34 @@ void lint_shell_layouts()
         settings.live_compact_mode = false;
     }
 
-    // Verify Auto (Simple) & Custom (Advanced) TTS Engine UI modes (Windows / VOICEVOX / OpenAI / Sherpa)
+    // Verify unified TTS Engine UI providers (Off / Windows / VOICEVOX+Aivis / OpenAI / Sherpa)
     // plus Live footer Mic Passthrough button render cleanly with zero overflows
     {
         shell.set_tab(vrctt::ui::NavTab::settings);
         shell.set_settings_subtab(1);
-        for (int mode = 0; mode <= 1; ++mode) {
-            settings.tts_setup_mode = mode;
-            const int max_prov      = (mode == 0) ? 4 : 4;
-            const int start_prov    = (mode == 0) ? 0 : 1;
-            for (int prov = start_prov; prov <= max_prov; ++prov) {
-                if (mode == 0 && prov > 0 && prov < 4) { continue; }
-                settings.tts_provider                   = prov;
-                settings.tts_direction                  = (prov == 4) ? 1 : 0;
-                settings.tts_passthrough_hotkey_enabled = (mode == 1 && prov == 4);
-                for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
-                    diags.clear();
-                    for (int f = 0; f < 4; ++f) {
-                        strata::input_state in{};
-                        in.display_size = sz;
-                        in.delta_time   = 1.0f / 60.0f;
-                        ui.begin_frame(in);
-                        shell.frame(ui);
-                        ui.end_frame();
-                    }
-                    for (const auto& d : diags) {
-                        std::fprintf(stderr, "UI LINT DIAG [TTSMode=%d Prov=%d @ %.0fx%.0f]: %s\n",
-                                     mode, prov, sz.x, sz.y, d.c_str());
-                        ++g_failed;
-                    }
-                    for (const auto& is : ui.audit_ui()) {
-                        std::fprintf(stderr, "UI LINT AUDIT [TTSMode=%d Prov=%d @ %.0fx%.0f] (%.*s): %s\n",
-                                     mode, prov, sz.x, sz.y, static_cast<int>(is.kind.size()), is.kind.data(), is.detail.c_str());
-                        ++g_failed;
-                    }
+        for (int prov = 0; prov <= 4; ++prov) {
+            settings.tts_provider                   = prov;
+            settings.tts_direction                  = (prov == 4 || prov == 2) ? 1 : 0;
+            settings.tts_passthrough_hotkey_enabled = (prov == 4);
+            for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
+                diags.clear();
+                for (int f = 0; f < 4; ++f) {
+                    strata::input_state in{};
+                    in.display_size = sz;
+                    in.delta_time   = 1.0f / 60.0f;
+                    ui.begin_frame(in);
+                    shell.frame(ui);
+                    ui.end_frame();
+                }
+                for (const auto& d : diags) {
+                    std::fprintf(stderr, "UI LINT DIAG [TTS Prov=%d @ %.0fx%.0f]: %s\n",
+                                 prov, sz.x, sz.y, d.c_str());
+                    ++g_failed;
+                }
+                for (const auto& is : ui.audit_ui()) {
+                    std::fprintf(stderr, "UI LINT AUDIT [TTS Prov=%d @ %.0fx%.0f] (%.*s): %s\n",
+                                 prov, sz.x, sz.y, static_cast<int>(is.kind.size()), is.kind.data(), is.detail.c_str());
+                    ++g_failed;
                 }
             }
         }
@@ -579,6 +575,136 @@ void lint_strata_layout_primitives()
               "Scrolling past top of inner scrollable must NOT scroll parent");
 }
 
+void lint_vr_overlay_offscreen()
+{
+    vrctt::ui::Theme      theme;
+    vrctt::core::Settings settings;
+    settings.vr_overlay_anchor = vrctt::core::VrAnchorMode::left_arm;
+
+    vrctt::pipeline::PipelineSnapshot snap;
+    snap.my_language     = "ru";
+    snap.target_language = "ja";
+    {
+        using Item = decltype(snap.items)::value_type;
+        Item it1{};
+        it1.id              = 1;
+        it1.dir             = vrctt::core::UtteranceDirection::outgoing;
+        it1.source_text     = "Привет, как дела?";
+        it1.translated_text = "こんにちは、元気？";
+        snap.items.push_back(std::move(it1));
+
+        Item it2{};
+        it2.id              = 2;
+        it2.dir             = vrctt::core::UtteranceDirection::incoming;
+        it2.source_text     = "元気だよ！今日はVRChat楽しいね";
+        it2.translated_text = "Отлично! Сегодня в VRChat весело";
+        snap.items.push_back(std::move(it2));
+    }
+    snap.live_peer_partial = "また後で話そう";
+
+    vrctt::platform::VrOverlay vr;
+    for (int fd : {-1, 0, 1}) {
+        settings.vr_overlay_font_delta = fd;
+        const auto res = vr.render_offscreen_test(snap, settings, theme);
+        CHECK_MSG(res.ok, "VR overlay offscreen D3D11 render should succeed");
+        CHECK_MSG(res.width == 800 && res.height == 420, "VR overlay texture should be 800x420");
+        CHECK_MSG(res.non_empty_pixels > 250000, "VR overlay texture should fill the rounded HUD card cleanly");
+        CHECK_MSG(res.diagnostics_count == 0, "VR overlay HUD card should produce zero Strata diagnostics");
+    }
+    settings.vr_overlay_font_delta = 0;
+
+    // Optional live SteamVR compositor integration test (triggered via VRC_RTT_LIVE_OPENVR=1 when SteamVR is running)
+    {
+        const char* live_env = std::getenv("VRC_RTT_LIVE_OPENVR");
+        if (live_env != nullptr && live_env[0] == '1') {
+            settings.vr_overlay_enabled = true;
+            settings.vr_overlay_anchor  = vrctt::core::VrAnchorMode::face_rigid;
+            vr.request_reconnect();
+            vr.step(snap, settings, theme, true);
+            const auto st0 = vr.state();
+            std::printf("[LIVE OPENVR] connect: status=%d tracked=%d tex=%llu msg='%s'\n",
+                        static_cast<int>(st0.status), st0.anchor_tracked ? 1 : 0,
+                        static_cast<unsigned long long>(st0.textures_submitted), st0.message.c_str());
+            CHECK_MSG(st0.status == vrctt::platform::VrOverlayStatus::connected,
+                      "Live SteamVR test: VrOverlay should connect to running SteamVR");
+            CHECK_MSG(st0.textures_submitted >= 1,
+                      "Live SteamVR test: VrOverlay should submit initial D3D11 texture");
+
+            // Cycle all 5 anchor modes dynamically + world recenter
+            for (int anc = 0; anc <= 4; ++anc) {
+                settings.vr_overlay_anchor = static_cast<vrctt::core::VrAnchorMode>(anc);
+                if (settings.vr_overlay_anchor == vrctt::core::VrAnchorMode::world) {
+                    vr.request_recenter_world();
+                }
+                vr.mark_dirty();
+                vr.step(snap, settings, theme, false);
+                const auto st = vr.state();
+                CHECK_MSG(st.status == vrctt::platform::VrOverlayStatus::connected,
+                          "Live SteamVR test: VrOverlay should remain connected across anchor switches");
+            }
+            const auto st_end = vr.state();
+            std::printf("[LIVE OPENVR] after 5-anchor cycle: tex=%llu alpha=%.2f\n",
+                        static_cast<unsigned long long>(st_end.textures_submitted), st_end.effective_alpha);
+            CHECK_MSG(st_end.textures_submitted >= 5,
+                      "Live SteamVR test: dirty redraws should submit updated textures on anchor change");
+
+            // Clean disable / detach
+            settings.vr_overlay_enabled = false;
+            vr.step(snap, settings, theme, false);
+            CHECK_MSG(vr.state().status == vrctt::platform::VrOverlayStatus::disabled,
+                      "Live SteamVR test: disabling should detach cleanly");
+        } else {
+            // Non-intrusive check: when SteamVR is not running, enabling must wait quietly without auto-launching it.
+            settings.vr_overlay_enabled = true;
+            vr.request_reconnect();
+            vr.step(snap, settings, theme, false);
+            const auto st = vr.state();
+            CHECK_MSG(st.status == vrctt::platform::VrOverlayStatus::waiting_for_steamvr ||
+                          st.status == vrctt::platform::VrOverlayStatus::connected,
+                      "VrOverlay should either wait quietly for SteamVR or attach if already running");
+            settings.vr_overlay_enabled = false;
+            vr.step(snap, settings, theme, false);
+        }
+    }
+
+    // Verify Settings -> SteamVR Overlay card lays out cleanly across all 5 anchor modes
+    auto created = vrctt::ui::create_context(theme.style(), 1.0f);
+    CHECK_MSG(created.has_value(), "failed to create context for VR settings layout lint");
+    if (!created) { return; }
+    strata::context          ui{std::move(*created)};
+    std::vector<std::string> diags;
+    ui.set_diagnostics({
+        .report = [](void* user, const strata::diagnostic& d) noexcept {
+            static_cast<std::vector<std::string>*>(user)->emplace_back(d.message);
+        },
+        .user = &diags,
+    });
+    vrctt::core::EnvConfig       env;
+    vrctt::core::Glossary        glossary;
+    vrctt::core::ModelManager    models;
+    vrctt::pipeline::Coordinator coord{settings, env, glossary, models};
+    vrctt::platform::Window      win;
+    vrctt::platform::HudWindow   hud;
+    vrctt::ui::Shell             shell{win, hud, theme, settings, env, glossary, models, coord, &vr};
+    shell.set_tab(vrctt::ui::NavTab::settings);
+    shell.set_settings_subtab(1);
+    for (int anc = 0; anc <= 4; ++anc) {
+        settings.vr_overlay_anchor = static_cast<vrctt::core::VrAnchorMode>(anc);
+        for (const strata::vec2 sz : {strata::vec2{760.0f, 480.0f}, strata::vec2{960.0f, 620.0f}}) {
+            diags.clear();
+            for (int f = 0; f < 4; ++f) {
+                strata::input_state in{};
+                in.display_size = sz;
+                in.delta_time   = 1.0f / 60.0f;
+                ui.begin_frame(in);
+                shell.frame(ui);
+                ui.end_frame();
+            }
+            CHECK_MSG(diags.empty(), "VR overlay settings card should emit zero diagnostics for every anchor mode");
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -586,6 +712,7 @@ int main()
     lint_theme_palette();
     lint_strata_layout_primitives();
     lint_shell_layouts();
+    lint_vr_overlay_offscreen();
 
     if (g_failed == 0) {
         std::printf("vrc_rtt_ui_lint: ALL UI LINT CHECKS PASSED\n");

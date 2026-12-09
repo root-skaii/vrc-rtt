@@ -23,6 +23,7 @@ enum class ModelKind : std::uint8_t {
     sherpa_runtime,
     audio_enhancer,
     tts_model,
+    tts_server,
 };
 
 struct ModelCatalogEntry {
@@ -75,6 +76,7 @@ struct ActiveDownloadSnapshot {
     DownloadState state{DownloadState::idle};
     std::uint64_t bytes_done{};
     std::uint64_t bytes_total{};
+    std::string   status_detail;
     std::string   error;
 };
 
@@ -103,6 +105,12 @@ public:
     void                        refresh_install_cache() const;
     [[nodiscard]] std::string   llama_server_exe_path() const;
     [[nodiscard]] std::string   sherpa_dll_path() const;
+    [[nodiscard]] std::string   aivisspeech_exe_path() const;
+    [[nodiscard]] std::string   voicevox_exe_path() const;
+    [[nodiscard]] std::string   gptsovits_exe_path() const;
+    [[nodiscard]] std::string   gptsovits_root_dir() const;
+    [[nodiscard]] std::string   fish_speech_exe_path() const;
+    [[nodiscard]] std::string   fish_speech_root_dir() const;
     [[nodiscard]] bool          sherpa_runtime_has_tts() const;
     [[nodiscard]] static bool   is_tts_enabled_sherpa_path(std::string_view dll_path) noexcept;
 
@@ -138,10 +146,24 @@ private:
     };
 
     [[nodiscard]] CachedInstallInfo probe_install_uncached(const ModelCatalogEntry& e) const;
+    [[nodiscard]] std::string       probe_sherpa_dll_uncached() const;
+    [[nodiscard]] bool              probe_sherpa_has_tts_uncached(std::string_view dll_path) const;
+    [[nodiscard]] std::string       probe_aivisspeech_exe_uncached() const;
+    [[nodiscard]] std::string       probe_voicevox_exe_uncached() const;
+    [[nodiscard]] std::pair<std::string, std::string> probe_gptsovits_uncached() const;
+    [[nodiscard]] std::pair<std::string, std::string> probe_fish_speech_uncached() const;
 
     std::vector<ModelCatalogEntry>                       catalog_;
     mutable std::mutex                                   mu_;
     mutable std::unordered_map<std::string, CachedInstallInfo> install_cache_;
+    mutable std::string                                  cached_sherpa_dll_path_;
+    mutable bool                                         cached_sherpa_has_tts_{false};
+    mutable std::string                                  cached_aivis_exe_path_;
+    mutable std::string                                  cached_voicevox_exe_path_;
+    mutable std::string                                  cached_gptsovits_exe_path_;
+    mutable std::string                                  cached_gptsovits_root_dir_;
+    mutable std::string                                  cached_fish_exe_path_;
+    mutable std::string                                  cached_fish_root_dir_;
     std::unordered_map<std::string, std::shared_ptr<DownloadTask>> tasks_;
 };
 

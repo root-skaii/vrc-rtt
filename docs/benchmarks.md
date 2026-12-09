@@ -141,6 +141,32 @@ Evaluated across short and multi-sentence conversational utterances in **EN, RU,
 3. **Zero Clipping at Low Flow Steps:**
    - A `0.92` knee / `0.985` ceiling soft-knee limiter guarantees **`0` clipped samples** even at `flow_steps = 2..4`.
 
+### 4.1 Dedicated Japanese TTS Comparison (5 Conversational VRChat JA Cases)
+
+Evaluated head-to-head on 5 Japanese VRChat sentences (`17–47` chars: greeting, casual slang with `アバター`, `フルトラ` / `キャリブレーション`, polite `です/ます`, and multi-sentence `インスタンス` farewell) on the reference RTX 4060 + Ryzen 5 5500 system:
+
+| Engine & Configuration | Backend / Integration | Sample Rate | Load / Startup | Short (`17 ch`) | Avg TTFA / Total | Avg RTF | Clipped | Voice Quality & Best Fit |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`AivisSpeech 1.3.1`** *(DirectML GPU, `まお`)* | VOICEVOX API (`:10101`) · RTX 4060 | **44.1 kHz** | 23.1 s *(1× start)* | 765 ms | **853 ms** *(no stream)* | **0.160×** | 3 | **Best natural & expressive Japanese** (Style-Bert-VITS2); native pitch accent, 100s of AivisHub voices. |
+| **`Supertonic 3 (INT8)`** *(`t=4, steps=5`, default)* | Built-in Sherpa CPU (0 VRAM) | **44.1 kHz** | **1.21 s** | 681 ms | **914 ms** / 1,390 ms | 0.203× | **0** | **Best zero-setup / 0-VRAM built-in**; sentence streaming + 10 voices (`F1-F5/M1-M5`), 24+ langs. |
+| `Supertonic 3 (INT8)` *(`t=4, steps=4`)* | Built-in Sherpa CPU (0 VRAM) | 44.1 kHz | 1.18 s | 598 ms | **788 ms** / 1,170 ms | 0.172× | **0** | Faster built-in JA with clean prosody and 0 clipping. |
+| `Supertonic 3 (INT8)` *(`t=4, steps=3`)* | Built-in Sherpa CPU (0 VRAM) | 44.1 kHz | 1.11 s | **408 ms** | **542 ms** / 822 ms | **0.120×** | **0** | Lowest-latency built-in neural JA; slightly softer consonant clarity. |
+| `Kokoro-82M v1.0 (INT8)` *(`t=4`, `jf_alpha`)* | Sidecar (`kokoro-onnx` + `misaki` CPU) | 24 kHz | **0.79 s** | 784 ms | 1,859 ms | 0.353× | **0** | Clean, natural 5-voice JA (`jf_alpha`..`jm_kumo`); slower than Supertonic 3 without sentence streaming. |
+| `Kokoro-82M v1.0 (FP32)` *(`t=4`, `jf_alpha`)* | Sidecar (`kokoro-onnx` + `misaki` CPU) | 24 kHz | 1.12 s | 923 ms | 2,013 ms | 0.388× | **0** | Marginally crisper than INT8 on ORT 1.32, ~8% slower. |
+| `AivisSpeech 1.3.1` *(CPU)* | VOICEVOX API (`:10101`) · 0 VRAM | 44.1 kHz | 20.3 s *(1× start)* | 1,033 ms | 1,943 ms | 0.334× | 5 | Same top-tier Style-Bert-VITS2 quality with 0 VRAM; ~2.3× slower than DirectML GPU. |
+| `Windows SAPI (Haruka)` | Built-in Windows Voice (0 VRAM) | 22.05 kHz | **0.23 s** | **33 ms** | **31 ms** | **0.005×** | **0** | Instantaneous fallback, but classic robotic/concatenative intonation. |
+
+#### Japanese TTS Takeaways & Other Notable Local Engines
+1. **Best Overall Japanese Voice Quality on RTX 4060 - `AivisSpeech 1.3.1` (DirectML GPU):**
+   - Runs Style-Bert-VITS2 models at **44.1 kHz** in **`853 ms` avg** (`0.160×` RTF) with far more natural Japanese pitch accent, breathing, and emotional nuance than multilingual models.
+   - Plugs directly into VRC-RTT's **VOICEVOX** provider (`http://127.0.0.1:10101`, default speaker ID `888753760`) and supports VRC-RTT's **Managed Local GPU Sidecar** (`run.exe --use_gpu --host 127.0.0.1 --port 10101`) for automatic startup and idle VRAM unloading.
+2. **Best Zero-VRAM / Built-in Japanese - `Supertonic 3 (INT8)` (`t=4, steps=4..5`):**
+   - Beats both `Kokoro-82M v1.0` (CPU) and `AivisSpeech` (CPU) in latency (`788–914 ms` TTFA vs. `1.86–1.94 s`) while using **0 VRAM**, loading in `1.2 s`, and requiring zero external setup.
+3. **Other Notable Local Japanese Engines (Not Benchmarked Here):**
+   - **`VOICEVOX Engine 0.26.2`** (~1.8 GB download): Same API as AivisSpeech (`:50021`); unmatched for iconic anime character voices (*Zundamon*, *Shikoku Metan*, *Kasukabe Tsumugi*) and manual mora/pitch-accent control.
+   - **`Style-Bert-VITS2` (Standalone)** / **`COEIROINK`**: Ideal if you want to train or load custom Japanese character voice models.
+   - **`Qwen3-TTS` (0.6B / 1.7B, GPU)**: Best for 3-second zero-shot Japanese voice cloning and natural-language style prompting on 8+ GB GPUs (heavier VRAM footprint when running alongside VRChat).
+
 ---
 
 ## 5. Concurrent ASR + TTS CPU Contention
@@ -162,6 +188,6 @@ Measured with simultaneous continuous ASR inference and Local CPU TTS synthesis 
 | Target Profile | Mic S2T | VRChat Peer S2T | Translator | Local TTS (Optional) | Typical Latency (Chatbox / First Audio) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Best Overall GPU (6+ GB VRAM · All 30+ Langs)** | `Parakeet TDT 0.6B v3 (Q8_0)` *(EU/RU)* or `Whisper Turbo (Q8_0)` *(CJK/Global)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, `dynctx=on`)* | `HY-MT3 1.8B (Q4_K_M)` *(102 langs, 3/3 glossary)* or `Gemma 4 E2B` *(best slang)* | `Supertonic 3` (`t=4, s=5`) · `Piper ZH FP32` *(ZH)* · `MMS Thai` *(TH)* | **~500 ms chatbox / ~1.1 s first voice** |
-| **Dedicated GPU · Japanese Specialist** | `Parakeet Q8` *(EU/RU)* / `Whisper Turbo Q8` *(Global)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, Greedy)* | `PLaMo 3 Translate 2B` *(GPU)* | `Supertonic 3` (`t=4, s=5`) or `VOICEVOX` *(JA)* | **~420 ms chatbox / ~1.0 s first voice** |
+| **Dedicated GPU · Japanese Specialist** | `Parakeet Q8` *(EU/RU)* / `Whisper Turbo Q8` *(Global)* | `Whisper Large-v3-Turbo (Q8_0)` *(Vulkan, Greedy)* | `PLaMo 3 Translate 2B` *(GPU)* | `AivisSpeech 1.3.1` *(DirectML GPU)*, `Supertonic 3` *(CPU)*, or `VOICEVOX` *(JA)* | **~420 ms chatbox / ~1.0–1.3 s first voice** |
 | **Cloud AI + Local GPU S2T (Low VRAM / Best Tone)** | `Parakeet Q8` or `Whisper Turbo Q5` *(GPU)* | Shared with Mic | `OpenCode qwen3.8-flash` or `DashScope qwen-mt-flash` | `Supertonic 3` (`t=4, s=5`) | **~1.4 s chatbox / ~2.0 s first voice** |
 | **Zero-VRAM / Max VRChat FPS (Pure CPU)** | `GigaAM-v4` *(RU+EN)* · `SenseVoiceSmall` *(CJK+EN)* · `Parakeet Q4_K` *(EU)* | `SenseVoiceSmall INT8` *(CJK+EN)* or `Parakeet Q4_K` *(EU)* | `PLaMo 3 0.8B` *(CPU, 588 ms)* or Cloud API | `Supertonic 3` (`t=2..4, s=4`) or Windows TTS | **~0.9–1.1 s chatbox / ~1.7 s first voice** |

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "core/vr_overlay_logic.hpp"
 #include "strata/config.hpp"
 #include "strata/keybinds.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -103,6 +106,33 @@ struct Settings {
     int           hud_h{210};
     float         hud_opacity{0.86f};
 
+    // SteamVR / OpenVR In-VR Overlay
+    bool         vr_overlay_enabled{false};
+    VrAnchorMode vr_overlay_anchor{VrAnchorMode::face_rigid};
+    std::array<VrTransformConfig, 5> vr_transforms{
+        default_vr_transform(VrAnchorMode::face_rigid),
+        default_vr_transform(VrAnchorMode::face_smooth),
+        default_vr_transform(VrAnchorMode::left_arm),
+        default_vr_transform(VrAnchorMode::right_arm),
+        default_vr_transform(VrAnchorMode::world),
+    };
+    float vr_overlay_opacity{0.90f};
+    int   vr_overlay_font_delta{0};        // -1 compact, 0 normal, +1 large
+    bool  vr_overlay_gaze_fade{true};      // Arm anchors: fade in when raised toward HMD
+    float vr_overlay_gaze_min_opacity{0.08f};
+    float vr_overlay_smooth_speed{6.0f};   // Smooth follow responsiveness (face_smooth)
+    int   vr_overlay_auto_hide_sec{0};     // 0 = always visible; >0 fades out after N sec silence
+    bool  vr_overlay_world_grab{false};    // World anchor: enable controller laser + trigger/grip grab-to-move
+
+    [[nodiscard]] VrTransformConfig& active_vr_transform() noexcept
+    {
+        return vr_transforms[std::min<std::size_t>(static_cast<std::size_t>(vr_overlay_anchor), vr_transforms.size() - 1)];
+    }
+    [[nodiscard]] const VrTransformConfig& active_vr_transform() const noexcept
+    {
+        return vr_transforms[std::min<std::size_t>(static_cast<std::size_t>(vr_overlay_anchor), vr_transforms.size() - 1)];
+    }
+
     // Audio
     std::string    mic_device_id; // empty = default communications/capture
     std::string    speaker_device_id; // empty = default render device (only used if allow_speaker_fallback is true)
@@ -192,7 +222,7 @@ struct Settings {
     // Optional TTS Readback
     int         tts_provider{0};  // 0=Off, 1=Windows Voice, 2=VOICEVOX, 3=Kokoro/OpenAI TTS, 4=Local Sherpa TTS
     int         tts_direction{0}; // 0=Incoming (VRChat->Me), 1=Outgoing (Me->VRChat), 2=Both
-    int         tts_setup_mode{0}; // 0=Auto (Simple), 1=Custom (Advanced)
+    int         tts_setup_mode{1}; // Legacy field retained for INI compatibility (unified TTS UI)
     std::string tts_voice;        // Empty = auto match language / speaker 0
     std::string tts_openai_url{"http://127.0.0.1:8880/v1"};
     std::string tts_openai_model{"kokoro"};
@@ -200,6 +230,12 @@ struct Settings {
     std::string tts_output_device; // Empty = System Default Audio Output
     float       tts_volume{0.85f};
     float       tts_speed{1.0f};
+    // VOICEVOX / AivisSpeech expression & naturalness tuning
+    float       tts_voicevox_intonation{1.18f};     // 0.50 .. 1.60 (1.0 = flat engine default; ~1.18 = more expressive)
+    float       tts_voicevox_pitch{0.0f};           // -0.10 .. +0.10 (keep near 0 to avoid vocoder distortion)
+    float       tts_voicevox_pause_scale{1.10f};    // 0.50 .. 1.80 (natural breathing pause at punctuation)
+    float       tts_voicevox_tempo_dynamics{1.10f}; // 0.50 .. 1.80 (AivisSpeech Style-Bert-VITS2 cadence variation)
+    bool        tts_voicevox_upspeak{true};         // Raise pitch naturally on questions (enable_interrogative_upspeak)
     std::string tts_sherpa_model_id; // Empty = auto resolve installed Sherpa TTS model for language
     int         tts_sherpa_threads{4};
     int         tts_sherpa_steps{5};

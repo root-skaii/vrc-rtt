@@ -101,9 +101,10 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                     "Google Free",
                     "Local GGUF",
                     "Custom API",
+                    "DeepL",
                 };
                 const item_list prov_items{k_prov_short};
-                int             prov_idx = static_cast<int>(settings_.primary_provider);
+                int             prov_idx = std::clamp(static_cast<int>(settings_.primary_provider), 0, 6);
 
                 const float avail_w      = ui.content_width();
                 const bool  show_presets = (avail_w >= 650.0f);
@@ -169,8 +170,11 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                             ui.row_next();
                             ui.set_next_item_width(-1.0f);
                             if (ui.combo("##live_prov", prov_idx, prov_items)) {
-                                settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 5));
+                                settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 6));
                                 (void)settings_.save(core::paths::settings_file());
+                                if (settings_.primary_provider == core::TranslatorProvider::local_llm) {
+                                    coord_.prewarm_local_llm_async();
+                                }
                             }
                             if (ui.item_hovered()) { ui.tooltip("Active Translation Provider"); }
                             ui.row_next();
@@ -197,8 +201,11 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                             ui.row_next();
                             ui.set_next_item_width(-1.0f);
                             if (ui.combo("##live_prov", prov_idx, prov_items)) {
-                                settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 5));
+                                settings_.primary_provider = static_cast<core::TranslatorProvider>(std::clamp(prov_idx, 0, 6));
                                 (void)settings_.save(core::paths::settings_file());
+                                if (settings_.primary_provider == core::TranslatorProvider::local_llm) {
+                                    coord_.prewarm_local_llm_async();
+                                }
                             }
                         }
                     }

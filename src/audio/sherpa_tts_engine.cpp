@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <utility>
 
 namespace vrctt::audio {
@@ -36,6 +37,11 @@ std::string find_file_matching(std::string_view dir,
         const std::string name = core::text::to_lower_ascii(core::text::narrow(entry.path().filename().wstring()));
         if (!contains_lo.empty() && name.find(contains_lo) == std::string::npos) { continue; }
         if (!suffix_lo.empty() && !name.ends_with(suffix_lo)) { continue; }
+        // Guard against Git LFS pointer stubs (e.g. 133-byte model.int8.onnx in vits-melo-tts-zh_en.tar.bz2).
+        if (suffix_lo == ".onnx") {
+            const auto fsz = entry.file_size(ec);
+            if (ec || fsz < 4096) { continue; }
+        }
         const std::string full = core::text::narrow(entry.path().wstring());
         if (!prefer_substr_lo.empty() && name.find(prefer_substr_lo) != std::string::npos) {
             return full;
@@ -129,7 +135,363 @@ bool load_wav_mono_float(std::string_view wav_path, std::vector<float>& samples_
     return !samples_out.empty();
 }
 
+std::unordered_set<std::string> load_ascii_lexicon_words(std::string_view csv_paths)
+{
+    std::unordered_set<std::string> words;
+    if (csv_paths.empty()) { return words; }
+
+    std::size_t pos = 0;
+    while (pos < csv_paths.size()) {
+        std::size_t comma = csv_paths.find(',', pos);
+        if (comma == std::string_view::npos) { comma = csv_paths.size(); }
+        const std::string_view path_sv = core::text::trim(csv_paths.substr(pos, comma - pos));
+        pos                            = comma + 1;
+        if (path_sv.empty()) { continue; }
+
+        std::ifstream ifs{std::filesystem::path{core::text::widen(path_sv)}, std::ios::binary};
+        if (!ifs.is_open()) { continue; }
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.empty()) { continue; }
+            std::size_t sep = 0;
+            while (sep < line.size() && line[sep] != ' ' && line[sep] != '\t' && line[sep] != '\r') {
+                ++sep;
+            }
+            if (sep == 0) { continue; }
+            bool all_ascii_word = true;
+            for (std::size_t i = 0; i < sep; ++i) {
+                const unsigned char c = static_cast<unsigned char>(line[i]);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'' || c == '-')) {
+                    all_ascii_word = false;
+                    break;
+                }
+            }
+            if (!all_ascii_word) { continue; }
+            words.insert(core::text::to_lower_ascii(std::string_view{line.data(), sep}));
+        }
+    }
+    return words;
+}
+
+bool is_ascii_alpha(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool is_ascii_upper(char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z');
+}
+
+bool is_ascii_lower(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z');
+}
+
+std::vector<std::string> split_camel_and_acronyms(std::string_view word)
+{
+    std::vector<std::string> parts;
+    if (word.empty()) { return parts; }
+    std::size_t start = 0;
+    for (std::size_t i = 1; i < word.size(); ++i) {
+        const char prev = word[i - 1];
+        const char cur  = word[i];
+        const char next = (i + 1 < word.size()) ? word[i + 1] : '\0';
+        const bool lower_to_upper = is_ascii_lower(prev) && is_ascii_upper(cur);
+        const bool acronym_to_word =
+            is_ascii_upper(prev) && is_ascii_upper(cur) && is_ascii_lower(next);
+        if (lower_to_upper || acronym_to_word) {
+            parts.emplace_back(word.substr(start, i - start));
+            start = i;
+        }
+    }
+    parts.emplace_back(word.substr(start));
+    return parts;
+}
+
+std::vector<std::string> segment_word_with_lexicon(std::string_view                       lo,
+                                                   const std::unordered_set<std::string>& known)
+{
+    const std::size_t n = lo.size();
+    if (n == 0) { return {}; }
+
+    constexpr int k_inf = 1'000'000;
+    std::vector<int>         dp(n + 1, k_inf);
+    std::vector<std::size_t> prev_idx(n + 1, 0);
+    dp[0] = 0;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if (dp[i] >= k_inf) { continue; }
+        const std::size_t max_len = std::min<std::size_t>(24, n - i);
+        for (std::size_t len = 1; len <= max_len; ++len) {
+            std::string sub{lo.substr(i, len)};
+            if (known.find(sub) == known.end()) { continue; }
+            // Strongly prefer longer real words over 2-letter fragments or single letters.
+            const int cost = (len >= 4) ? 8 : (len == 3) ? 10 : (len == 2) ? 16 : 30;
+            if (dp[i] + cost < dp[i + len]) {
+                dp[i + len]       = dp[i] + cost;
+                prev_idx[i + len] = i;
+            }
+        }
+    }
+
+    if (dp[n] >= k_inf) {
+        // Fallback: spell out letters that exist in lexicon
+        std::vector<std::string> letters;
+        for (char c : lo) {
+            std::string s(1, c);
+            if (known.find(s) != known.end()) { letters.push_back(std::move(s)); }
+        }
+        return letters;
+    }
+
+    std::vector<std::string> out;
+    for (std::size_t cur = n; cur > 0; cur = prev_idx[cur]) {
+        const std::size_t p = prev_idx[cur];
+        out.emplace_back(lo.substr(p, cur - p));
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+void resolve_single_english_token(std::string_view                       raw,
+                                  const std::unordered_set<std::string>& known,
+                                  std::vector<std::string>&              out_tokens,
+                                  int                                    depth = 0)
+{
+    if (raw.empty() || depth > 4) { return; }
+    const std::string lo = core::text::to_lower_ascii(raw);
+
+    // 1. Exact lexicon hit — preserve original casing/pronunciation verbatim.
+    if (known.find(lo) != known.end()) {
+        out_tokens.emplace_back(raw);
+        return;
+    }
+
+    // 2. Strip trailing possessive "'s" (e.g. "VRChat's" -> "v r chats" / "v r chat's").
+    if (lo.size() > 2 && lo.ends_with("'s")) {
+        const std::size_t before = out_tokens.size();
+        resolve_single_english_token(raw.substr(0, raw.size() - 2), known, out_tokens, depth + 1);
+        if (out_tokens.size() > before) {
+            const std::string last_lo = core::text::to_lower_ascii(out_tokens.back());
+            if (known.find(last_lo + "'s") != known.end()) {
+                out_tokens.back() += "'s";
+            } else if (known.find(last_lo + "s") != known.end()) {
+                out_tokens.back() += "s";
+            }
+        }
+        return;
+    }
+
+    // 3. Curated phonetic expansions for popular VRChat / AI / gaming / anime terms
+    //    that are missing from static Kokoro lexicons.
+    static constexpr std::pair<std::string_view, std::string_view> k_overrides[] = {
+        {"vrchat",      "v r chat"},
+        {"deepseek",    "deep seek"},
+        {"openai",      "open a i"},
+        {"chatgpt",     "chat g p t"},
+        {"gptsovits",   "g p t so v i t s"},
+        {"sovits",      "so v i t s"},
+        {"voicevox",    "voice vox"},
+        {"aivisspeech", "eye v i s speech"},
+        {"aivis",       "eye v i s"},
+        {"vtuber",      "v tuber"},
+        {"vtubers",     "v tubers"},
+        {"github",      "git hub"},
+        {"tiktok",      "tick talk"},
+        {"roblox",      "row blocks"},
+        {"bilibili",    "billy billy"},
+        {"qwen",        "queen"},
+        {"onnx",        "on x"},
+        {"gguf",        "g g u f"},
+        {"vram",        "v ram"},
+        {"vulkan",      "vulcan"},
+        {"cuda",        "coo da"},
+        {"macos",       "mac o s"},
+        {"ios",         "i o s"},
+        {"wifi",        "why fie"},
+        {"waifu",       "wife ooh"},
+        {"senpai",      "sen pie"},
+        {"neko",        "neck o"},
+        {"miku",        "me coo"},
+        {"genshin",     "gen shin"},
+        {"honkai",      "honk eye"},
+        {"valorant",    "valor ant"},
+        {"fullbody",    "full body"},
+        {"headpat",     "head pat"},
+        {"headpats",    "head pats"},
+        {"catgirl",     "cat girl"},
+        {"catgirls",    "cat girls"},
+        {"foxgirl",     "fox girl"},
+        {"foxgirls",    "fox girls"},
+        {"vrc",         "v r c"},
+        {"fbt",         "f b t"},
+        {"osc",         "o s c"},
+        {"tts",         "t t s"},
+        {"asr",         "a s r"},
+        {"vad",         "v a d"},
+        {"llm",         "l l m"},
+        {"rtt",         "r t t"},
+        {"gpt",         "g p t"},
+        {"gpu",         "g p u"},
+        {"cpu",         "c p u"},
+        {"rtx",         "r t x"},
+        {"gtx",         "g t x"},
+        {"amd",         "a m d"},
+        {"fps",         "f p s"},
+        {"afk",         "a f k"},
+        {"brb",         "b r b"},
+        {"npc",         "n p c"},
+        {"rpg",         "r p g"},
+        {"pvp",         "p v p"},
+        {"pve",         "p v e"},
+        {"dlc",         "d l c"},
+        {"api",         "a p i"},
+        {"sdk",         "s d k"},
+        {"usb",         "u s b"},
+        {"url",         "u r l"},
+        {"bgm",         "b g m"},
+        {"sfx",         "s f x"},
+        {"dm",          "d m"},
+        {"pm",          "p m"},
+        {"pc",          "p c"},
+        {"vr",          "v r"},
+        {"ar",          "a r"},
+        {"ui",          "u i"},
+        {"ux",          "u x"},
+        {"lol",         "l o l"},
+        {"obs",         "o b s"},
+        {"dlss",        "d l s s"},
+        {"hdmi",        "h d m i"},
+        {"asmr",        "a s m r"},
+    };
+    for (const auto& [k, repl] : k_overrides) {
+        if (lo == k) {
+            std::size_t p = 0;
+            while (p < repl.size()) {
+                std::size_t sp = repl.find(' ', p);
+                if (sp == std::string_view::npos) { sp = repl.size(); }
+                const std::string_view piece = repl.substr(p, sp - p);
+                p                            = sp + 1;
+                if (!piece.empty()) {
+                    resolve_single_english_token(piece, known, out_tokens, depth + 1);
+                }
+            }
+            return;
+        }
+    }
+
+    // 4. All-caps short acronyms not in lexicon (e.g. "VRC", "NVME", "VRAM") -> spell out letter-by-letter.
+    bool all_upper = true;
+    for (char c : raw) {
+        if (!is_ascii_upper(c)) {
+            all_upper = false;
+            break;
+        }
+    }
+    if (all_upper && raw.size() >= 2 && raw.size() <= 5) {
+        for (char c : lo) {
+            std::string s(1, c);
+            if (known.find(s) != known.end()) { out_tokens.push_back(std::move(s)); }
+        }
+        return;
+    }
+
+    // 5. Split CamelCase / Acronym boundaries (e.g. "VoiceChat" -> "Voice" + "Chat", "SteamVR" -> "Steam" + "VR").
+    const auto camel = split_camel_and_acronyms(raw);
+    if (camel.size() > 1) {
+        for (const auto& part : camel) {
+            resolve_single_english_token(part, known, out_tokens, depth + 1);
+        }
+        return;
+    }
+
+    // 6. Dynamic-programming decomposition into valid lexicon words (handles lowercase compounds
+    //    like "voicechat", "livestream", "speedrun", "animegirl" and falls back cleanly to letters).
+    std::string alpha_only;
+    alpha_only.reserve(lo.size());
+    for (char c : lo) {
+        if (is_ascii_lower(c)) { alpha_only.push_back(c); }
+    }
+    const auto segs = segment_word_with_lexicon(alpha_only, known);
+    if (!segs.empty()) {
+        for (const auto& s : segs) { out_tokens.push_back(s); }
+    } else {
+        out_tokens.emplace_back(raw);
+    }
+}
+
 } // namespace
+
+std::string resolve_lexicon_oov_text(std::string_view                       text,
+                                     const std::unordered_set<std::string>& known_en_words)
+{
+    // Only run when the model has an English lexicon containing at least basic single letters.
+    if (text.empty() || known_en_words.empty() ||
+        known_en_words.find("a") == known_en_words.end() ||
+        known_en_words.find("z") == known_en_words.end()) {
+        return std::string{text};
+    }
+
+    std::string out;
+    out.reserve(text.size() + 32);
+
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (!is_ascii_alpha(text[i])) {
+            // Separate trailing letter-adjacent digits cleanly (e.g. "RTX4090" -> "r t x 4090")
+            out.push_back(text[i]);
+            ++i;
+            continue;
+        }
+
+        // Collect contiguous ASCII letter token (including interior apostrophe like "don't" / "VRChat's").
+        const std::size_t start = i;
+        while (i < text.size()) {
+            if (is_ascii_alpha(text[i])) {
+                ++i;
+            } else if (text[i] == '\'' && i > start && (i + 1) < text.size() && is_ascii_alpha(text[i + 1])) {
+                ++i;
+            } else {
+                break;
+            }
+        }
+
+        const std::string_view tok = text.substr(start, i - start);
+        const std::string      lo  = core::text::to_lower_ascii(tok);
+        const bool             hit = (known_en_words.find(lo) != known_en_words.end());
+        const bool             next_is_digit = (i < text.size() && text[i] >= '0' && text[i] <= '9');
+
+        if (hit) {
+            out.append(tok);
+            if (next_is_digit) { out.push_back(' '); }
+            continue;
+        }
+
+        std::vector<std::string> resolved;
+        resolve_single_english_token(tok, known_en_words, resolved);
+        if (resolved.empty()) {
+            out.append(tok);
+            continue;
+        }
+
+        // Add gentle spacing around multi-token English expansions when glued directly to non-ASCII text
+        // (e.g. "玩VRChat和" -> "玩 v r chat 和") so Kokoro tokenizes each English piece cleanly.
+        const bool prev_non_space = !out.empty() && out.back() != ' ' && out.back() != '\t' && out.back() != '\n';
+        const bool prev_non_ascii = prev_non_space && (static_cast<unsigned char>(out.back()) >= 0x80u);
+        if (prev_non_ascii) { out.push_back(' '); }
+
+        for (std::size_t k = 0; k < resolved.size(); ++k) {
+            if (k > 0) { out.push_back(' '); }
+            out.append(resolved[k]);
+        }
+
+        const bool next_non_ascii = (i < text.size() && static_cast<unsigned char>(text[i]) >= 0x80u);
+        if (next_non_ascii || next_is_digit) { out.push_back(' '); }
+    }
+
+    return out;
+}
 
 SherpaTtsFamily classify_sherpa_tts_id(std::string_view model_id) noexcept
 {
@@ -140,7 +502,7 @@ SherpaTtsFamily classify_sherpa_tts_id(std::string_view model_id) noexcept
     if (lo.find("pocket") != std::string::npos)     { return SherpaTtsFamily::pocket; }
     if (lo.find("matcha") != std::string::npos)     { return SherpaTtsFamily::matcha; }
     if (lo.find("vits") != std::string::npos || lo.find("piper") != std::string::npos ||
-        lo.find("mms") != std::string::npos) {
+        lo.find("mms") != std::string::npos || lo.find("melo") != std::string::npos) {
         return SherpaTtsFamily::vits;
     }
     return SherpaTtsFamily::unknown;
@@ -249,6 +611,12 @@ bool SherpaTtsEngine::load_model(std::string_view sherpa_dll_path,
         return true;
     }
 
+    struct LoadingGuard {
+        std::atomic<bool>& flag;
+        explicit LoadingGuard(std::atomic<bool>& f) noexcept : flag{f} { flag.store(true, std::memory_order_release); }
+        ~LoadingGuard() { flag.store(false, std::memory_order_release); }
+    } loading_guard{loading_};
+
     // Release any previous handle before creating the new TTS instance.
     {
         asr::SherpaTtsApi api{};
@@ -319,7 +687,7 @@ bool SherpaTtsEngine::load_model(std::string_view sherpa_dll_path,
         cfg.model.kokoro.voices       = s2.c_str();
         cfg.model.kokoro.tokens       = s3.c_str();
         cfg.model.kokoro.lexicon      = s4.empty() ? nullptr : s4.c_str();
-        cfg.model.kokoro.data_dir     = data_dir.empty() ? nullptr : data_dir.c_str();
+        cfg.model.kokoro.data_dir     = s4.empty() && !data_dir.empty() ? data_dir.c_str() : nullptr;
         cfg.model.kokoro.dict_dir     = dict_dir.empty() ? nullptr : dict_dir.c_str();
         cfg.model.kokoro.length_scale = 1.0f;
         break;
@@ -419,13 +787,27 @@ bool SherpaTtsEngine::load_model(std::string_view sherpa_dll_path,
         return false;
     }
 
+    // Load English lexicon word set for lexicon-based models so English OOV words
+    // (like "VRChat", "DeepSeek", "OpenAI", "GPU", "RTX") are automatically resolved
+    // instead of silently skipped by Sherpa-ONNX v2+.
+    std::string lexicon_csv;
+    if (fam == SherpaTtsFamily::kokoro)        { lexicon_csv = s4; }
+    else if (fam == SherpaTtsFamily::vits)     { lexicon_csv = s3; }
+    else if (fam == SherpaTtsFamily::matcha)   { lexicon_csv = s4; }
+    else if (fam == SherpaTtsFamily::zipvoice) { lexicon_csv = s5; }
+    std::unordered_set<std::string> en_words = load_ascii_lexicon_words(lexicon_csv);
+
     const int sr   = api.sample_rate(next);
     const int nspk = std::max(1, static_cast<int>(api.num_speakers(next)));
     {
         const std::lock_guard lock{mu_};
         tts_                   = next;
-        model_id_              = std::string{model_id};
-        model_dir_             = std::string{model_dir};
+        known_en_words_        = std::move(en_words);
+        {
+            const std::lock_guard mlock{meta_mu_};
+            model_id_  = std::string{model_id};
+            model_dir_ = std::string{model_dir};
+        }
         loaded_threads_        = eff_threads;
         loaded_silence_scale_  = eff_sil;
         family_.store(fam, std::memory_order_release);
@@ -433,8 +815,8 @@ bool SherpaTtsEngine::load_model(std::string_view sherpa_dll_path,
         num_speakers_.store(nspk, std::memory_order_release);
         loaded_.store(true, std::memory_order_release);
     }
-    core::log::info("TTS", "Sherpa-ONNX TTS ready ({}, {} Hz, {} voices, threads={})",
-                    model_id, sr, nspk, eff_threads);
+    core::log::info("TTS", "Sherpa-ONNX TTS ready ({}, {} Hz, {} voices, threads={}, en_lex={})",
+                    model_id, sr, nspk, eff_threads, known_en_words_.size());
     return true;
 }
 
@@ -446,8 +828,12 @@ void SherpaTtsEngine::unload_model()
         const std::lock_guard lock{mu_};
         loaded_.store(false, std::memory_order_release);
         old = std::exchange(tts_, nullptr);
-        model_id_.clear();
-        model_dir_.clear();
+        known_en_words_.clear();
+        {
+            const std::lock_guard mlock{meta_mu_};
+            model_id_.clear();
+            model_dir_.clear();
+        }
         num_speakers_.store(0, std::memory_order_release);
         sample_rate_.store(0, std::memory_order_release);
         family_.store(SherpaTtsFamily::unknown, std::memory_order_release);
@@ -463,13 +849,13 @@ void SherpaTtsEngine::unload_model()
 
 std::string SherpaTtsEngine::loaded_model_id() const
 {
-    const std::lock_guard lock{mu_};
+    const std::lock_guard lock{meta_mu_};
     return model_id_;
 }
 
 std::string SherpaTtsEngine::loaded_model_dir() const
 {
-    const std::lock_guard lock{mu_};
+    const std::lock_guard lock{meta_mu_};
     return model_dir_;
 }
 
@@ -523,8 +909,15 @@ bool SherpaTtsEngine::synthesize_streaming(
     if (fam == SherpaTtsFamily::supertonic) {
         const std::string_view st_lang = normalize_supertonic_lang(lang_code);
         if (st_lang.empty()) {
-            err_out = std::format("Supertonic 3 does not support '{}' - install a Chinese Sherpa TTS model (Kokoro / Piper ZH).",
-                                  lang_code);
+            if (lang_code == "zh" || lang_code == "zh-tw") {
+                err_out = std::format("Supertonic 3 does not support '{}' - install a Chinese Sherpa TTS model (Piper XiaoYa / Kokoro).",
+                                      lang_code);
+            } else if (lang_code == "th") {
+                err_out = "Supertonic 3 does not support 'th' - install Meta MMS Thai TTS in Models -> Local Voice / TTS Models.";
+            } else {
+                err_out = std::format("Supertonic 3 does not support '{}' - choose a compatible TTS model in Models -> Local Voice / TTS Models.",
+                                      lang_code);
+            }
             return false;
         }
         core::Json ej = core::Json::object();
@@ -550,10 +943,13 @@ bool SherpaTtsEngine::synthesize_streaming(
         }
     }
 
-    const std::string text_str{core::text::trim(text)};
+    std::string text_str{core::text::trim(text)};
     if (text_str.empty()) {
         err_out = "Empty text for Sherpa-ONNX TTS";
         return false;
+    }
+    if (!known_en_words_.empty()) {
+        text_str = resolve_lexicon_oov_text(text_str, known_en_words_);
     }
 
     struct StreamCtx {

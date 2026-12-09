@@ -69,6 +69,15 @@ void TitleBar::frame(Painter& p,
     } else if (snap.whisper_loading) {
         status_str = "Loading Speech Model...";
         dot_col    = pal.accent_hover;
+    } else if (snap.tts_sidecar_starting) {
+        status_str = !snap.tts_sidecar_status.empty() ? snap.tts_sidecar_status : "Starting TTS Sidecar...";
+        dot_col    = pal.accent_hover;
+    } else if (snap.tts_local_loading) {
+        status_str = "Loading TTS Voice Model...";
+        dot_col    = pal.accent_hover;
+    } else if (snap.tts_synthesizing) {
+        status_str = std::format("Synthesizing ({})...", snap.tts_backend_label);
+        dot_col    = pal.accent_hover;
     } else if ((settings.mic_enabled && !snap.mic_asr_loaded) || (settings.peer_enabled && !snap.peer_asr_loaded)) {
         status_str = std::format("{} ↔ {} · S2T Missing", my_l.short_code, tgt_l.short_code);
         dot_col    = pal.warning;

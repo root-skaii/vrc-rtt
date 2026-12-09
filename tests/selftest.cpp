@@ -17,6 +17,7 @@
 #include "core/settings.hpp"
 #include "core/sysinfo.hpp"
 #include "core/text.hpp"
+#include "core/vr_overlay_logic.hpp"
 #include "osc/osc_packet.hpp"
 #include "osc/osc_query.hpp"
 #include "osc/vrchat_osc.hpp"
@@ -27,6 +28,7 @@
 #include "translate/llama_server_mgr.hpp"
 #include "translate/openai_translator.hpp"
 #include "translate/prompt_builder.hpp"
+#include "strata/backend/openvr.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -571,6 +573,24 @@ void test_env_mask_and_models()
     CHECK(mm.find("tts-pocket-en-int8") == nullptr);
     CHECK(mm.find("tts-zipvoice-zh-en-int8") == nullptr);
     CHECK(mm.find("tts-piper-zh-xiaoya-int8") == nullptr);
+    CHECK(mm.find("tts-vits-zh-bronya") == nullptr);
+    CHECK(mm.find("tts-melo-zh-en") != nullptr);
+    CHECK(mm.find("voicevox-engine") != nullptr);
+    CHECK(mm.find("gptsovits-engine") != nullptr);
+    CHECK(mm.find("fish-speech-engine") != nullptr);
+
+    // Parallel HTTP Range downloader helpers
+    CHECK(vrctt::core::parse_content_range_total("bytes 0-0/1903367709") == 1903367709ULL);
+    CHECK(vrctt::core::parse_content_range_total("bytes 0-0/*") == 0ULL);
+    CHECK(vrctt::core::parse_content_range_total("invalid") == 0ULL);
+    {
+        const auto ch = vrctt::core::compute_download_chunks(10ULL * 1024ULL * 1024ULL + 123ULL, 4u * 1024u * 1024u);
+        CHECK(ch.size() == 3);
+        CHECK(ch[0].first == 0ULL && ch[0].second == 4ULL * 1024ULL * 1024ULL - 1ULL);
+        CHECK(ch[1].first == 4ULL * 1024ULL * 1024ULL && ch[1].second == 8ULL * 1024ULL * 1024ULL - 1ULL);
+        CHECK(ch[2].first == 8ULL * 1024ULL * 1024ULL && ch[2].second == 10ULL * 1024ULL * 1024ULL + 122ULL);
+        CHECK(vrctt::core::compute_download_chunks(0, 4096).empty());
+    }
 
     // Regression tests: Cyrillic T:/C: homoglyphs & HY-MT3 source_lang_override
     {
@@ -724,7 +744,10 @@ void test_process_loopback_probe()
     }};
     sta_thread.join();
     CHECK(sta_probe == direct_probe);
-    if (sys.os_build >= 19045) {
+    // Headless Windows Server CI runners (e.g. GitHub Actions windows-2022) have Windows Audio stopped
+    // with no active audio render endpoints, so process loopback correctly probes false there.
+    const auto devs = vrctt::audio::enumerate_audio_devices();
+    if (sys.os_build >= 19045 && !devs.render_devices.empty()) {
         CHECK(sys.supports_process_loopback);
     }
 }
@@ -1216,11 +1239,84 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(oa_j.has_value() && oa_j->find("voice")->as_string() == "jf_alpha");
         CHECK(oa_j.has_value() && oa_j->find("response_format")->as_string() == "wav");
 
+        const std::string gsv = audio::build_gptsovits_tts_payload(
+            "Hello there", "en", "C:\\ref\\hutao.wav", "你好呀，今天也一起玩吧！", 1.05f);
+        const auto gsv_j = core::Json::parse(gsv);
+        CHECK(gsv_j.has_value() && gsv_j->find("text")->as_string() == "Hello there.");
+        CHECK(gsv_j.has_value() && gsv_j->find("text_lang")->as_string() == "en");
+        CHECK(gsv_j.has_value() && gsv_j->find("prompt_lang")->as_string() == "zh");
+        CHECK(gsv_j.has_value() && gsv_j->find("ref_audio_path")->as_string() == "C:\\ref\\hutao.wav");
+        CHECK(gsv_j.has_value() && gsv_j->find("media_type")->as_string() == "wav");
+        CHECK(gsv_j.has_value() && gsv_j->find("top_k")->as_int() == 10);
+
+        const std::string fish = audio::build_fish_speech_tts_payload("你好世界", "furina");
+        const auto fish_j = core::Json::parse(fish);
+        CHECK(fish_j.has_value() && fish_j->find("reference_id")->as_string() == "furina");
+        CHECK(fish_j.has_value() && fish_j->find("format")->as_string() == "wav");
+        const auto fish_auto = core::Json::parse(audio::build_fish_speech_tts_payload("你好", "auto"));
+        CHECK(fish_auto.has_value() && fish_auto->find("reference_id") == nullptr);
+
         const std::string vvq = audio::build_voicevox_query_url("http://127.0.0.1:50021/", "こんにちは", "3");
         CHECK(vvq.starts_with("http://127.0.0.1:50021/audio_query?text="));
         CHECK(vvq.ends_with("&speaker=3"));
         CHECK(audio::build_voicevox_synth_url("http://127.0.0.1:50021/", "8") ==
               "http://127.0.0.1:50021/synthesis?speaker=8");
+        CHECK(audio::build_voicevox_synth_url("http://127.0.0.1:50021/", "8", true) ==
+              "http://127.0.0.1:50021/synthesis?speaker=8&enable_interrogative_upspeak=true");
+        CHECK(audio::build_voicevox_synth_url("http://127.0.0.1:50021/", "8", false) ==
+              "http://127.0.0.1:50021/synthesis?speaker=8&enable_interrogative_upspeak=false");
+
+        // VOICEVOX text sanitization & AudioQuery expression tuning
+        CHECK(audio::sanitize_voicevox_text("*やった*!!! ねえ... すごい~ \xF0\x9F\x98\x82") ==
+              "やった! ねえ\xE2\x80\xA6 すごい\xEF\xBD\x9E");
+        {
+            audio::TtsConfig vv_cfg{};
+            vv_cfg.speed                   = 1.05f;
+            vv_cfg.voicevox_intonation     = 1.24f;
+            vv_cfg.voicevox_pitch          = 0.02f;
+            vv_cfg.voicevox_pause_scale    = 1.15f;
+            vv_cfg.voicevox_tempo_dynamics = 1.20f;
+
+            // Standard VOICEVOX query (no tempoDynamicsScale) must NOT inject unknown keys
+            const std::string vv_raw =
+                R"({"speedScale":1.0,"pitchScale":0.0,"intonationScale":1.0,"pauseLengthScale":1.0,"prePhonemeLength":0.1,"postPhonemeLength":0.1})";
+            const auto vv_tuned = core::Json::parse(audio::apply_voicevox_query_tuning(vv_raw, vv_cfg));
+            CHECK(vv_tuned.has_value());
+            if (vv_tuned) {
+                CHECK(std::abs(vv_tuned->find("intonationScale")->as_number() - 1.24) < 0.005);
+                CHECK(std::abs(vv_tuned->find("pitchScale")->as_number() - 0.02) < 0.005);
+                CHECK(std::abs(vv_tuned->find("pauseLengthScale")->as_number() - 1.15) < 0.005);
+                CHECK(std::abs(vv_tuned->find("prePhonemeLength")->as_number() - 0.05) < 0.005);
+                CHECK(vv_tuned->find("tempoDynamicsScale") == nullptr);
+            }
+
+            // AivisSpeech query (has tempoDynamicsScale) updates tempoDynamicsScale too
+            const std::string aivis_raw =
+                R"({"speedScale":1.0,"pitchScale":0.0,"intonationScale":1.0,"tempoDynamicsScale":1.0,"pauseLengthScale":1.0})";
+            const auto aivis_tuned = core::Json::parse(audio::apply_voicevox_query_tuning(aivis_raw, vv_cfg));
+            CHECK(aivis_tuned.has_value() && aivis_tuned->find("tempoDynamicsScale") != nullptr &&
+                  std::abs(aivis_tuned->find("tempoDynamicsScale")->as_number() - 1.20) < 0.005);
+        }
+
+        // Sherpa Kokoro English OOV resolver (ensures "VRChat", "DeepSeek", "OpenAI", "RTX4090", compounds never get skipped)
+        {
+            std::unordered_set<std::string> lex{
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+                "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+                "chat", "deep", "seek", "open", "voice", "vox", "hello", "world",
+                "discord", "full", "body", "live", "stream", "steam", "anime", "girl",
+            };
+            CHECK(audio::resolve_lexicon_oov_text("hello world Discord", lex) == "hello world Discord");
+            CHECK(audio::resolve_lexicon_oov_text("我在玩VRChat和DeepSeek", lex) ==
+                  "我在玩 v r chat 和 deep seek");
+            CHECK(audio::resolve_lexicon_oov_text("OpenAI RTX4090 GPU", lex) ==
+                  "open a i r t x 4090 g p u");
+            CHECK(audio::resolve_lexicon_oov_text("SteamVR livestream AnimeGirl", lex) ==
+                  "Steam v r live stream Anime Girl");
+            // Models without English lexicon letters must stay untouched
+            const std::unordered_set<std::string> zh_only_lex{};
+            CHECK(audio::resolve_lexicon_oov_text("我在玩VRChat", zh_only_lex) == "我在玩VRChat");
+        }
 
         // Windows voice matching: missing language returns empty (never falls back to unrelated default voice)
         const std::vector<audio::TtsVoiceInfo> win_voices{
@@ -1265,12 +1361,44 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(audio::build_tts_health_url("http://127.0.0.1:50021/", 2) == "http://127.0.0.1:50021/version");
         CHECK(audio::build_tts_health_url("http://127.0.0.1:8880/v1/audio/speech", 3) ==
               "http://127.0.0.1:8880/v1/models");
+        CHECK(audio::build_tts_health_url("http://127.0.0.1:9880/tts", 3) == "http://127.0.0.1:9880/openapi.json");
+        CHECK(audio::build_tts_health_url("http://127.0.0.1:8080/v1/tts", 3) == "http://127.0.0.1:8080/v1/health");
         CHECK(audio::build_tts_health_url("http://127.0.0.1:9090", 3) == "http://127.0.0.1:9090/health");
+        CHECK(audio::infer_sidecar_working_dir("C:\\GPT-SoVITS\\runtime\\python.exe") == "C:\\GPT-SoVITS");
+        CHECK(audio::infer_sidecar_working_dir("C:\\fish-speech\\.venv\\Scripts\\python.exe") == "C:\\fish-speech");
+        CHECK(audio::infer_sidecar_working_dir("C:\\Aivis\\run.exe") == "C:\\Aivis");
+
+        CHECK(audio::extract_url_origin("http://127.0.0.1:10101/version") == "http://127.0.0.1:10101");
+        CHECK(audio::extract_url_origin("HTTP://LOCALHOST:50021/speakers") == "http://127.0.0.1:50021");
+        CHECK(audio::extract_url_origin("not-a-url").empty());
+        CHECK(audio::tts_sidecar_matches_endpoint("http://127.0.0.1:10101/version", "http://127.0.0.1:10101"));
+        CHECK(audio::tts_sidecar_matches_endpoint("http://localhost:50021/version", "http://127.0.0.1:50021/"));
+        CHECK(audio::tts_sidecar_matches_endpoint("http://127.0.0.1:8880/health", "http://127.0.0.1:8880/v1"));
+        CHECK(!audio::tts_sidecar_matches_endpoint("http://127.0.0.1:10101/version", "http://127.0.0.1:50021"));
+        CHECK(!audio::tts_sidecar_matches_endpoint("http://127.0.0.1:10101/version", "https://api.openai.com/v1"));
+        CHECK(!audio::tts_sidecar_matches_endpoint("", "http://127.0.0.1:50021"));
+
+        // Remote VOICEVOX/AivisSpeech & OpenAI/Kokoro voice list parsers
+        {
+            const auto vv_voices = audio::parse_voicevox_speakers_json(
+                R"([{"name":"まお","styles":[{"name":"ノーマル","id":888753760},{"name":"ふつう","id":888753761}]},{"name":"ずんだもん","styles":[{"name":"ノーマル","id":3}]}])");
+            CHECK(vv_voices.size() == 3);
+            CHECK(vv_voices[0].id == "888753760" && vv_voices[0].label == "まお - ノーマル");
+            CHECK(vv_voices[1].id == "888753761" && vv_voices[1].label == "まお - ふつう");
+            CHECK(vv_voices[2].id == "3" && vv_voices[2].label == "ずんだもん - ノーマル");
+            CHECK(audio::parse_voicevox_speakers_json("not json").empty());
+
+            const auto oa_obj = audio::parse_openai_voices_json(R"({"voices":["af_heart","jf_alpha","zf_xiaobei"]})");
+            CHECK(oa_obj.size() == 3 && oa_obj[1].id == "jf_alpha" && oa_obj[1].label == "jf_alpha");
+            const auto oa_arr = audio::parse_openai_voices_json(R"(["nova","alloy"])");
+            CHECK(oa_arr.size() == 2 && oa_arr[0].id == "nova");
+        }
 
         // Sherpa-ONNX TTS model classification, Supertonic language normalization & voice labels
         CHECK(audio::classify_sherpa_tts_id("tts-supertonic-3-int8") == audio::SherpaTtsFamily::supertonic);
         CHECK(audio::classify_sherpa_tts_id("tts-kokoro-v1_1-zh-en") == audio::SherpaTtsFamily::kokoro);
         CHECK(audio::classify_sherpa_tts_id("tts-piper-zh-xiaoya") == audio::SherpaTtsFamily::vits);
+        CHECK(audio::classify_sherpa_tts_id("tts-melo-zh-en") == audio::SherpaTtsFamily::vits);
         CHECK(audio::classify_sherpa_tts_id("tts-mms-th") == audio::SherpaTtsFamily::vits);
         CHECK(audio::classify_sherpa_tts_id("tts-pocket-en-int8") == audio::SherpaTtsFamily::pocket);
         CHECK(audio::classify_sherpa_tts_id("tts-zipvoice-zh-en-int8") == audio::SherpaTtsFamily::zipvoice);
@@ -1967,6 +2095,194 @@ void test_perf_optimizations_and_human_speech()
     }
 }
 
+void test_vr_overlay_logic()
+{
+    using namespace vrctt::core;
+    using namespace strata;
+
+    const auto near_f = [](float a, float b, float eps = 1e-3f) { return std::abs(a - b) <= eps; };
+    const auto near_v = [&](vr_vec3 a, vr_vec3 b, float eps = 1e-3f) {
+        return near_f(a.x, b.x, eps) && near_f(a.y, b.y, eps) && near_f(a.z, b.z, eps);
+    };
+
+    // 1. Strata vr_types pose composition & inverse identity
+    {
+        const vr_pose a{{1.2f, -0.5f, 2.3f}, vr_quat_from_euler_deg(25.0f, -40.0f, 15.0f)};
+        const vr_pose inv = vr_pose_inverse(a);
+        const vr_pose id  = vr_pose_mul(a, inv);
+        CHECK(near_v(id.position, {0.0f, 0.0f, 0.0f}, 1e-3f));
+        CHECK(near_f(std::abs(id.orientation.w), 1.0f, 1e-3f));
+
+        vr_panel p_legacy{};
+        p_legacy.head_locked = true;
+        CHECK(p_legacy.effective_anchor() == vr_anchor::hmd);
+        vr_panel p_arm{};
+        p_arm.anchor = vr_anchor::left_hand;
+        CHECK(p_arm.effective_anchor() == vr_anchor::left_hand);
+    }
+
+    // 2. Euler -> Quat -> Euler round-trip (used when World grab-move persists to settings.ini)
+    {
+        const float cases[][3] = {
+            {0.0f, 0.0f, 0.0f},
+            {15.0f, -60.0f, 10.0f},
+            {-35.0f, 135.0f, -25.0f},
+            {45.0f, -170.0f, 30.0f},
+        };
+        for (const auto& ang : cases) {
+            VrTransformConfig in{};
+            in.pos_x     = 0.5f;
+            in.pos_y     = 1.4f;
+            in.pos_z     = -1.2f;
+            in.rot_pitch = ang[0];
+            in.rot_yaw   = ang[1];
+            in.rot_roll  = ang[2];
+            in.width_m   = 0.72f;
+            in.curvature = 0.12f;
+
+            const vr_pose           p1  = compose_vr_pose(in);
+            const VrTransformConfig out = extract_world_transform(p1, in.width_m, in.curvature);
+            const vr_pose           p2  = compose_vr_pose(out);
+            CHECK(near_v(p1.position, p2.position, 1e-3f));
+            const float qdot = std::abs(p1.orientation.x * p2.orientation.x +
+                                        p1.orientation.y * p2.orientation.y +
+                                        p1.orientation.z * p2.orientation.z +
+                                        p1.orientation.w * p2.orientation.w);
+            CHECK(qdot > 0.999f);
+        }
+    }
+
+    // 3. Place in front of HMD (level with horizon, facing viewer even when HMD is pitched or rotated)
+    {
+        const vr_pose hmd{{1.0f, 1.6f, 2.0f}, vr_quat_from_euler_deg(-30.0f, -90.0f, 0.0f)};
+        const vr_pose placed = place_in_front_of_hmd(hmd, 1.2f, -0.1f);
+        CHECK(near_v(placed.position, {2.2f, 1.5f, 2.0f}, 1e-2f));
+        CHECK(vr_facing_hmd_dot(placed, hmd) > 0.99f);
+    }
+
+    // 4. Arm presets mirror cleanly between left & right hand
+    {
+        const auto l = vr_arm_preset(VrAnchorMode::left_arm, VrArmPreset::inner_wrist);
+        const auto r = vr_arm_preset(VrAnchorMode::right_arm, VrArmPreset::inner_wrist);
+        CHECK(near_f(l.pos_x, -r.pos_x));
+        CHECK(near_f(l.rot_yaw, -r.rot_yaw));
+        CHECK(near_f(l.rot_roll, -r.rot_roll));
+        CHECK(near_f(l.pos_y, r.pos_y));
+        CHECK(near_f(l.width_m, r.width_m));
+    }
+
+    // 5. Wrist gaze-fade dot product & opacity curve
+    {
+        const vr_pose hmd{{0.0f, 1.6f, 0.0f}, {}};
+        const vr_pose facing{{0.0f, 1.6f, -0.5f}, {}};
+        const vr_pose away{{0.0f, 1.6f, -0.5f}, vr_quat_from_euler_deg(0.0f, 180.0f, 0.0f)};
+        CHECK(vr_facing_hmd_dot(facing, hmd) > 0.99f);
+        CHECK(vr_facing_hmd_dot(away, hmd) < -0.99f);
+
+        const float a_hi  = compute_gaze_fade_target(0.95f, 0.90f, 0.08f);
+        const float a_mid = compute_gaze_fade_target(0.52f, 0.90f, 0.08f);
+        const float a_lo  = compute_gaze_fade_target(0.10f, 0.90f, 0.08f);
+        CHECK(near_f(a_hi, 0.90f));
+        CHECK(near_f(a_lo, 0.08f));
+        CHECK(a_mid > a_lo && a_mid < a_hi);
+    }
+
+    // 6. Smooth follow converges cleanly without teleporting after initialization
+    {
+        VrSmoothFollower follower;
+        const auto       cfg = default_vr_transform(VrAnchorMode::face_smooth);
+        const vr_pose    hmd0{{0.0f, 1.6f, 0.0f}, {}};
+        const vr_pose    p0 = follower.step(hmd0, cfg, 0.016f, 6.0f);
+        CHECK(follower.initialized());
+        CHECK(near_f(p0.position.z, cfg.pos_z, 1e-2f));
+
+        const vr_pose hmd1{{0.0f, 1.6f, 0.0f}, vr_quat_from_euler_deg(0.0f, 90.0f, 0.0f)};
+        const vr_pose p1 = follower.step(hmd1, cfg, 0.016f, 6.0f);
+        CHECK(std::abs(p1.position.x - p0.position.x) > 0.01f);
+        CHECK(std::abs(p1.position.x - cfg.pos_z) > 0.3f);
+
+        vr_pose p_conv = p1;
+        for (int i = 0; i < 120; ++i) {
+            p_conv = follower.step(hmd1, cfg, 0.016f, 6.0f);
+        }
+        CHECK(near_f(p_conv.position.x, cfg.pos_z, 0.03f));
+        CHECK(near_f(p_conv.position.z, 0.0f, 0.03f));
+    }
+
+    // 7. World Grab-to-Move state machine (grab, move, joystick push/pull, release)
+    {
+        VrWorldGrabber grabber;
+        vr_pose        panel{{0.0f, 1.4f, -1.5f}, {}};
+
+        std::array<VrGrabController, 2> c{};
+        c[1].tracked     = true;
+        c[1].hit         = true;
+        c[1].aim         = {{0.2f, 1.2f, -0.3f}, {}};
+        c[1].grab_button = true;
+
+        auto r0 = grabber.step(false, c, panel, 0.016f);
+        CHECK(!r0.grabbing && !grabber.grabbing());
+
+        c[1].grab_button = false;
+        (void)grabber.step(true, c, panel, 0.016f);
+        c[1].grab_button = true;
+        auto r1 = grabber.step(true, c, panel, 0.016f);
+        CHECK(r1.grabbing && r1.hand_index == 1);
+
+        c[1].aim.position.x += 0.5f;
+        c[1].joystick_y = 1.0f;
+        auto r2 = grabber.step(true, c, panel, 0.5f);
+        CHECK(r2.grabbing && r2.pose_changed);
+        CHECK(near_f(r2.pose.position.x, 0.5f, 1e-2f));
+        CHECK(r2.pose.position.z < panel.position.z - 0.4f);
+        panel = r2.pose;
+
+        c[1].grab_button = false;
+        auto r3 = grabber.step(true, c, panel, 0.016f);
+        CHECK(!r3.grabbing && r3.just_released && !grabber.grabbing());
+    }
+
+    // 8. Settings INI round-trip for all VR overlay settings & per-anchor transforms
+    {
+        const auto tmp = (std::filesystem::temp_directory_path() / "vrc_rtt_selftest_vr.ini").string();
+        Settings s_out;
+        s_out.vr_overlay_enabled          = true;
+        s_out.vr_overlay_anchor           = VrAnchorMode::left_arm;
+        s_out.vr_overlay_opacity          = 0.77f;
+        s_out.vr_overlay_font_delta       = 1;
+        s_out.vr_overlay_gaze_fade        = false;
+        s_out.vr_overlay_gaze_min_opacity = 0.22f;
+        s_out.vr_overlay_smooth_speed     = 9.5f;
+        s_out.vr_overlay_auto_hide_sec    = 12;
+        s_out.vr_overlay_world_grab       = true;
+        s_out.vr_transforms[static_cast<std::size_t>(VrAnchorMode::world)] = {
+            .pos_x = 0.42f, .pos_y = 1.55f, .pos_z = -1.80f,
+            .rot_pitch = 5.5f, .rot_yaw = -22.25f, .rot_roll = 1.5f,
+            .width_m = 0.88f, .curvature = 0.25f,
+        };
+        CHECK(s_out.save(tmp));
+
+        Settings s_in;
+        CHECK(s_in.load(tmp));
+        CHECK(s_in.vr_overlay_enabled == true);
+        CHECK(s_in.vr_overlay_anchor == VrAnchorMode::left_arm);
+        CHECK(near_f(s_in.vr_overlay_opacity, 0.77f, 0.01f));
+        CHECK(s_in.vr_overlay_font_delta == 1);
+        CHECK(s_in.vr_overlay_gaze_fade == false);
+        CHECK(near_f(s_in.vr_overlay_gaze_min_opacity, 0.22f, 0.01f));
+        CHECK(near_f(s_in.vr_overlay_smooth_speed, 9.5f, 0.05f));
+        CHECK(s_in.vr_overlay_auto_hide_sec == 12);
+        CHECK(s_in.vr_overlay_world_grab == true);
+        const auto& wt = s_in.vr_transforms[static_cast<std::size_t>(VrAnchorMode::world)];
+        CHECK(near_f(wt.pos_x, 0.42f) && near_f(wt.pos_y, 1.55f) && near_f(wt.pos_z, -1.80f));
+        CHECK(near_f(wt.rot_pitch, 5.5f, 0.05f) && near_f(wt.rot_yaw, -22.25f, 0.05f) && near_f(wt.rot_roll, 1.5f, 0.05f));
+        CHECK(near_f(wt.width_m, 0.88f) && near_f(wt.curvature, 0.25f));
+
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1984,6 +2300,58 @@ int main()
     test_cache_echo_guard_and_models_list();
     test_noise_oscquery_tts_and_profiles();
     test_perf_optimizations_and_human_speech();
+    test_vr_overlay_logic();
+
+    // Optional live integration test (triggered via VRC_RTT_LIVE_AIVIS_EXE / VRC_RTT_LIVE_7Z env vars)
+    {
+        using namespace vrctt;
+        wchar_t wbuf[1024]{};
+        if (const DWORD n = ::GetEnvironmentVariableW(L"VRC_RTT_LIVE_AIVIS_EXE", wbuf, 1024); n > 0 && n < 1024) {
+            const std::string aivis_exe = core::text::narrow(std::wstring_view{wbuf, n});
+            core::Settings     s;
+            core::EnvConfig    env;
+            core::Glossary     gl;
+            core::ModelManager mm;
+            s.tts_provider            = 2;
+            s.tts_voicevox_url        = "http://127.0.0.1:10131";
+            s.tts_voice.clear();
+            s.tts_sidecar_enabled     = true;
+            s.tts_sidecar_exe         = aivis_exe;
+            s.tts_sidecar_args        = "--use_gpu --host 127.0.0.1 --port 10131";
+            s.tts_sidecar_health_url  = "http://127.0.0.1:10131/version";
+
+            pipeline::Coordinator coord{s, env, gl, mm};
+            coord.fetch_remote_tts_voices_async(true);
+            for (int i = 0; i < 650; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (!coord.remote_tts_voices_snapshot().loading) { break; }
+            }
+            const auto rv = coord.remote_tts_voices_snapshot();
+            std::printf("[LIVE] Load Voices: count=%zu err='%s'\n", rv.voices.size(), rv.error.c_str());
+            for (const auto& v : rv.voices) {
+                std::printf("  - id=%s label=%s\n", v.id.c_str(), v.label.c_str());
+            }
+            CHECK(!rv.loading);
+            CHECK(rv.error.empty());
+            CHECK(!rv.voices.empty());
+            CHECK(coord.snapshot().tts_sidecar_running);
+            CHECK(audio::tts_sidecar_matches_endpoint(coord.snapshot().tts_sidecar_health_url, "http://127.0.0.1:10131"));
+            coord.stop_tts_sidecar();
+            CHECK(!coord.snapshot().tts_sidecar_running);
+        }
+        if (const DWORD n = ::GetEnvironmentVariableW(L"VRC_RTT_LIVE_7Z", wbuf, 1024); n > 0 && n < 1024) {
+            const std::string arc = core::text::narrow(std::wstring_view{wbuf, n});
+            std::error_code   ec;
+            const auto        out_dir = std::filesystem::temp_directory_path(ec) / "vrc_rtt_live_7z_test";
+            std::filesystem::remove_all(out_dir, ec);
+            std::string ext_err;
+            const bool  ok = core::extract_archive(arc, core::text::narrow(out_dir.wstring()), &ext_err);
+            std::printf("[LIVE] extract_archive(.7z): ok=%d err='%s'\n", ok ? 1 : 0, ext_err.c_str());
+            CHECK(ok);
+            CHECK(std::filesystem::is_regular_file(out_dir / "Windows-x64" / "run.exe", ec));
+            std::filesystem::remove_all(out_dir, ec);
+        }
+    }
 
     if (g_failed == 0) {
         std::printf("vrc_rtt_selftest: ALL CHECKS PASSED\n");

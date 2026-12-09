@@ -27,6 +27,7 @@ set(VRCRTT_CORE_SOURCES
     core/settings.cpp
     core/sysinfo.cpp
     core/text.cpp
+    core/vr_overlay_logic.cpp
     audio/noise_suppressor.cpp
     audio/resampler.cpp
     audio/sherpa_tts_engine.cpp
@@ -56,11 +57,13 @@ set(VRCRTT_UI_SOURCES
     platform/gpu.cpp
     platform/hud_window.cpp
     platform/instance.cpp
+    platform/vr_overlay.cpp
     platform/window.cpp
     ui/diagnostics_view.cpp
     ui/flags.cpp
     ui/fonts.cpp
     ui/glossary_view.cpp
+    ui/hud_feed.cpp
     ui/live_view.cpp
     ui/models_view.cpp
     ui/painter.cpp
@@ -82,9 +85,13 @@ target_link_libraries(vrc-rtt PRIVATE
     strata::strata
     vrc_rtt_options
     vrc_rtt_bzip2
-    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
+    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib comdlg32.lib
     shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
+
+if(TARGET openvr_api AND COMMAND strata_openvr_copy_dll)
+    strata_openvr_copy_dll(vrc-rtt)
+endif()
 
 if(VRCRTT_BUILD_WHISPER)
     target_link_libraries(vrc-rtt PRIVATE whisper_headers)
@@ -108,6 +115,7 @@ target_link_libraries(vrc_rtt_selftest PRIVATE
     vrc_rtt_bzip2
     shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
+
 if(VRCRTT_BUILD_WHISPER)
     target_link_libraries(vrc_rtt_selftest PRIVATE whisper_headers)
     target_compile_definitions(vrc_rtt_selftest PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
@@ -125,9 +133,10 @@ target_link_libraries(vrc_rtt_ui_lint PRIVATE
     strata::strata
     vrc_rtt_options
     vrc_rtt_bzip2
-    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib
+    d3d11.lib dxgi.lib dwmapi.lib shcore.lib shell32.lib ole32.lib user32.lib gdi32.lib comdlg32.lib
     shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
+
 if(VRCRTT_BUILD_WHISPER)
     target_link_libraries(vrc_rtt_ui_lint PRIVATE whisper_headers)
     target_compile_definitions(vrc_rtt_ui_lint PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)
@@ -146,6 +155,7 @@ target_link_libraries(vrc_rtt_bench PRIVATE
     vrc_rtt_bzip2
     shell32.lib ole32.lib user32.lib shlwapi.lib advapi32.lib winhttp.lib ws2_32.lib bcrypt.lib avrt.lib mmdevapi.lib winmm.lib
 )
+
 if(VRCRTT_BUILD_WHISPER)
     target_link_libraries(vrc_rtt_bench PRIVATE whisper_headers)
     target_compile_definitions(vrc_rtt_bench PRIVATE VRCRTT_HAS_WHISPER_HEADERS=1)

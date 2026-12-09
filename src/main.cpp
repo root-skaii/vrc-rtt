@@ -9,6 +9,7 @@
 #include "platform/gpu.hpp"
 #include "platform/hud_window.hpp"
 #include "platform/instance.hpp"
+#include "platform/vr_overlay.hpp"
 #include "platform/window.hpp"
 #include "strata/frame.hpp"
 #include "ui/fonts.hpp"
@@ -117,6 +118,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     hud.get_bounds(settings.hud_x, settings.hud_y, settings.hud_w, settings.hud_h);
     hud.set_visible(settings.show_hud);
 
+    platform::VrOverlay vr_overlay;
+    vr_overlay.set_shared_device(gpu.shared_device());
+    vr_overlay.on_settings_changed = [&] {
+        (void)settings.save(core::paths::settings_file());
+    };
+
     auto persist_bounds = [&] {
         const auto [lw, lh] = win.logical_size();
         if (lw >= 760 && lh >= 480) {
@@ -145,7 +152,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     core::log::set_waker(win.waker());
     coord.start(win.waker());
 
-    ui::Shell shell{win, hud, theme, settings, env, glossary, models, coord};
+    ui::Shell shell{win, hud, theme, settings, env, glossary, models, coord, &vr_overlay};
     shell.init_gpu_assets(gpu.renderer());
     win.hit_test = [&](strata::vec2 pt) { return shell.hit_test(pt); };
 
@@ -185,12 +192,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             }
         }
 
+        const pipeline::PipelineSnapshot live_snap = (hud.visible() || settings.vr_overlay_enabled)
+            ? coord.snapshot()
+            : pipeline::PipelineSnapshot{};
         if (hud.visible()) {
-            if (!hud.step(coord.snapshot(), theme, force_draw)) {
+            if (!hud.step(live_snap, theme, force_draw)) {
                 settings.show_hud = false;
                 persist_bounds();
             }
         }
+        vr_overlay.step(live_snap, settings, theme, false);
     };
 
     win.on_live_resize = [&] {
@@ -208,8 +219,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         if (win.closed()) { break; }
 
         if (win.minimized()) {
-            if (hud.visible()) { (void)hud.step(coord.snapshot(), theme, false); }
-            platform::Window::wait_messages(hud.visible() ? 50u : 250u);
+            if (hud.visible() || settings.vr_overlay_enabled) {
+                const auto snap = coord.snapshot();
+                if (hud.visible()) { (void)hud.step(snap, theme, false); }
+                vr_overlay.step(snap, settings, theme, false);
+            }
+            const DWORD min_wait = vr_overlay.needs_fast_tick(settings)
+                ? 16u
+                : ((hud.visible() || settings.vr_overlay_enabled) ? 50u : 250u);
+            platform::Window::wait_messages(min_wait);
             continue;
         }
 
@@ -221,6 +239,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             DWORD wait_ms = (next_s == strata::no_deadline)
                 ? (settings.mic_mode != core::MicCaptureMode::voice_activity ? 40u : 250u)
                 : static_cast<DWORD>(std::clamp(std::ceil(next_s * 1000.0), 1.0, 250.0));
+            if (vr_overlay.needs_fast_tick(settings)) {
+                wait_ms = std::min<DWORD>(wait_ms, 16u);
+            } else if (settings.vr_overlay_enabled) {
+                wait_ms = std::min<DWORD>(wait_ms, 50u);
+            }
             platform::Window::wait_messages(wait_ms);
         } else {
             gpu.pace_to_display();
@@ -233,6 +256,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     shell.release_gpu_assets(&gpu.renderer());
     core::log::set_waker({});
     coord.stop();
+    vr_overlay.destroy();
     hud.destroy();
     core::log::disable_file();
     platform::instance::release();

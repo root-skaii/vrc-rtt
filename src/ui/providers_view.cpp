@@ -251,7 +251,40 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                     set_primary(core::TranslatorProvider::opencode);
                 });
 
-            if (auto r = ui.row({col_weight(1.05f), col_weight(1.15f), col_weight(0.80f)}, tokens::space_md)) {
+            const auto oc_models = coord_.opencode_models_snapshot();
+            std::vector<std::string> oc_ids;
+            std::vector<std::string> oc_labels;
+            if (!oc_models.models.empty()) {
+                for (const auto& m : oc_models.models) {
+                    oc_ids.push_back(m);
+                    oc_labels.push_back(m);
+                }
+            } else {
+                const std::pair<const char*, const char*> oc_def[] = {
+                    {"qwen3.8-flash",      "qwen3.8-flash (Recommended)"},
+                    {"claude-haiku-5-5",   "claude-haiku-5-5"},
+                    {"glm-5.3-flash",      "glm-5.3-flash"},
+                    {"deepseek-v4.1-flash","deepseek-v4.1-flash"},
+                };
+                for (const auto& [id, lbl] : oc_def) {
+                    oc_ids.emplace_back(id);
+                    oc_labels.emplace_back(lbl);
+                }
+            }
+            int oc_sel = -1;
+            for (std::size_t i = 0; i < oc_ids.size(); ++i) {
+                if (oc_ids[i] == env_opencode_model_) {
+                    oc_sel = static_cast<int>(i);
+                    break;
+                }
+            }
+            const int oc_custom_idx = static_cast<int>(oc_labels.size());
+            oc_labels.emplace_back("Custom model...");
+            if (oc_sel < 0 || oc_model_custom_) {
+                oc_sel = oc_custom_idx;
+            }
+
+            if (auto r = ui.row({col_weight(1.05f), col_weight(1.15f), col_fixed(134.0f)}, tokens::space_md, valign::bottom)) {
                 {
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_dim("API Key");
@@ -262,64 +295,58 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 ui.row_next();
                 {
                     auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Base URL");
+                    ui.text_dim(!oc_models.models.empty()
+                                    ? std::format("Model ({} live from server)", oc_models.models.size())
+                                    : "Model");
                 }
                 ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##oc_url", env_opencode_url_, "https://opencode.ai/zen/go/v1");
+                if (ui.combo("##oc_model_cb", oc_sel, item_list{oc_labels})) {
+                    if (oc_sel == oc_custom_idx) {
+                        oc_model_custom_ = true;
+                    } else if (oc_sel >= 0 && oc_sel < oc_custom_idx) {
+                        oc_model_custom_    = false;
+                        env_opencode_model_ = oc_ids[static_cast<std::size_t>(oc_sel)];
+                    }
+                }
                 ui.row_next();
-                {
-                    auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Model");
-                }
-                ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##oc_model", env_opencode_model_, "qwen3.8-flash");
-            }
-            const auto oc_models = coord_.opencode_models_snapshot();
-            if (auto h = ui.hstack("##oc_presets", {.gap = tokens::space_xs, .align_y = valign::center, .wrap = true})) {
-                {
-                    auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Models:");
-                }
-                if (ui.button("qwen3.8-flash", button_variant::subtle)) { env_opencode_model_ = "qwen3.8-flash"; }
-                if (ui.button("claude-haiku-5-5", button_variant::subtle)) { env_opencode_model_ = "claude-haiku-5-5"; }
-                if (ui.button("glm-5.3-flash", button_variant::subtle)) { env_opencode_model_ = "glm-5.3-flash"; }
-                if (ui.button("deepseek-v4.1-flash", button_variant::subtle)) { env_opencode_model_ = "deepseek-v4.1-flash"; }
+                ui.set_next_item_align(halign::stretch);
                 {
                     auto d = ui.disabled_if(oc_models.loading);
-                    if (ui.button(oc_models.loading ? "Loading..." : "Refresh Models", button_variant::outline)) {
+                    if (p.icon_btn(glyph::refresh, oc_models.loading ? "Loading..." : "Refresh", button_variant::outline)) {
                         apply_env_buffers_to_config();
                         coord_.fetch_opencode_models_async();
                     }
                 }
+            }
+            if (oc_sel == oc_custom_idx) {
+                if (auto r = ui.row({col_weight(1.0f), col_weight(1.0f)}, tokens::space_md)) {
+                    {
+                        auto cf = ui.with_font(fonts_.caption);
+                        ui.text_dim("Custom Model ID");
+                    }
+                    ui.set_next_item_width(-1.0f);
+                    (void)ui.input_text("##oc_model", env_opencode_model_, "qwen3.8-flash");
+                    ui.row_next();
+                    {
+                        auto cf = ui.with_font(fonts_.caption);
+                        ui.text_dim("Custom Base URL");
+                    }
+                    ui.set_next_item_width(-1.0f);
+                    (void)ui.input_text("##oc_url", env_opencode_url_, "https://opencode.ai/zen/go/v1");
+                }
+            } else if (ui.collapsing_header("Advanced OpenCode Endpoint##oc_adv")) {
+                {
+                    auto cf = ui.with_font(fonts_.caption);
+                    ui.text_dim("Base URL");
+                }
+                ui.set_next_item_width(-1.0f);
+                (void)ui.input_text("##oc_url_adv", env_opencode_url_, "https://opencode.ai/zen/go/v1");
             }
             if (oc_models.loading) {
                 if (auto h = ui.hstack("##oc_m_load", {.gap = tokens::space_sm, .align_y = valign::center})) {
                     ui.spinner(12.0f, pal.accent);
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_dim("Fetching available models...");
-                }
-            } else if (!oc_models.models.empty()) {
-                for (std::size_t i = 0; i < oc_models.models.size(); ++i) {
-                    if (oc_models.models[i] == env_opencode_model_) {
-                        opencode_fetched_idx_ = static_cast<int>(i);
-                        break;
-                    }
-                }
-                opencode_fetched_idx_ = std::clamp(opencode_fetched_idx_, 0,
-                                                   static_cast<int>(oc_models.models.size()) - 1);
-                if (auto r = ui.row({col_weight(1.0f), col_fixed(156.0f)}, tokens::space_sm, valign::center)) {
-                    ui.set_next_item_width(-1.0f);
-                    if (ui.combo("##oc_live_models", opencode_fetched_idx_, item_list{oc_models.models})) {
-                        if (opencode_fetched_idx_ >= 0 &&
-                            opencode_fetched_idx_ < static_cast<int>(oc_models.models.size())) {
-                            env_opencode_model_ = oc_models.models[static_cast<std::size_t>(opencode_fetched_idx_)];
-                        }
-                    }
-                    ui.row_next();
-                    {
-                        auto cf = ui.with_font(fonts_.caption);
-                        ui.text_dim(std::format("{} live models", oc_models.models.size()));
-                    }
                 }
             }
             if (!oc_models.error.empty()) {
@@ -431,32 +458,49 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 auto cf = ui.with_font(fonts_.caption);
                 ui.text_dim("Translation Model (Dedicated MT + Glossary)");
             }
-            if (auto r = ui.row({col_weight(1.0f), col_fixed(76.0f), col_fixed(108.0f)}, tokens::space_sm, valign::center)) {
-                ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##ds_mt_m", env_dashscope_mt_model_, "qwen-mt-flash");
-                ui.row_next();
-                ui.set_next_item_align(halign::stretch);
-                if (ui.button("Test##ds_mt", button_variant::outline)) {
-                    dispatch_test(core::TranslatorProvider::dashscope_qwen_mt);
-                }
-                ui.row_next();
-                {
-                    auto d = ui.disabled_if(mt_active);
-                    ui.set_next_item_align(halign::stretch);
-                    if (ui.button(mt_active ? "Active##ds_mt_u" : "Use Qwen-MT", button_variant::primary)) {
-                        apply_env_buffers_to_config();
-                        set_primary(core::TranslatorProvider::dashscope_qwen_mt);
+            {
+                const std::vector<std::string> mt_ids{"qwen-mt-flash", "qwen-mt-plus", "qwen-mt-lite"};
+                const std::vector<std::string> mt_labels{
+                    "qwen-mt-flash (Recommended · Fast)",
+                    "qwen-mt-plus (Higher Quality)",
+                    "qwen-mt-lite (Ultra-Light)",
+                    "Custom model...",
+                };
+                int mt_sel = 3;
+                if (!ds_mt_model_custom_) {
+                    for (std::size_t i = 0; i < mt_ids.size(); ++i) {
+                        if (mt_ids[i] == env_dashscope_mt_model_) { mt_sel = static_cast<int>(i); break; }
                     }
                 }
-            }
-            if (auto h = ui.hstack("##ds_mt_presets", {.gap = tokens::space_xs, .align_y = valign::center, .wrap = true})) {
-                {
-                    auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Presets:");
+                if (auto r = ui.row({col_weight(1.0f), col_fixed(76.0f), col_fixed(108.0f)}, tokens::space_sm, valign::center)) {
+                    ui.set_next_item_width(-1.0f);
+                    if (ui.combo("##ds_mt_cb", mt_sel, item_list{mt_labels})) {
+                        if (mt_sel == 3) {
+                            ds_mt_model_custom_ = true;
+                        } else if (mt_sel >= 0 && mt_sel < 3) {
+                            ds_mt_model_custom_     = false;
+                            env_dashscope_mt_model_ = mt_ids[static_cast<std::size_t>(mt_sel)];
+                        }
+                    }
+                    ui.row_next();
+                    ui.set_next_item_align(halign::stretch);
+                    if (ui.button("Test##ds_mt", button_variant::outline)) {
+                        dispatch_test(core::TranslatorProvider::dashscope_qwen_mt);
+                    }
+                    ui.row_next();
+                    {
+                        auto d = ui.disabled_if(mt_active);
+                        ui.set_next_item_align(halign::stretch);
+                        if (ui.button(mt_active ? "Active##ds_mt_u" : "Use Qwen-MT", button_variant::primary)) {
+                            apply_env_buffers_to_config();
+                            set_primary(core::TranslatorProvider::dashscope_qwen_mt);
+                        }
+                    }
                 }
-                if (ui.button("qwen-mt-flash", button_variant::subtle)) { env_dashscope_mt_model_ = "qwen-mt-flash"; }
-                if (ui.button("qwen-mt-plus", button_variant::subtle)) { env_dashscope_mt_model_ = "qwen-mt-plus"; }
-                if (ui.button("qwen-mt-lite", button_variant::subtle)) { env_dashscope_mt_model_ = "qwen-mt-lite"; }
+                if (mt_sel == 3) {
+                    ui.set_next_item_width(-1.0f);
+                    (void)ui.input_text("##ds_mt_m", env_dashscope_mt_model_, "qwen-mt-flash");
+                }
             }
 
             ui.separator();
@@ -465,32 +509,49 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 auto cf = ui.with_font(fonts_.caption);
                 ui.text_dim("Chat Model (Context + Tone + Back-Check)");
             }
-            if (auto r = ui.row({col_weight(1.0f), col_fixed(76.0f), col_fixed(108.0f)}, tokens::space_sm, valign::center)) {
-                ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##ds_ch_m", env_dashscope_chat_model_, "qwen-flash");
-                ui.row_next();
-                ui.set_next_item_align(halign::stretch);
-                if (ui.button("Test##ds_ch", button_variant::outline)) {
-                    dispatch_test(core::TranslatorProvider::dashscope_qwen);
-                }
-                ui.row_next();
-                {
-                    auto d = ui.disabled_if(ch_active);
-                    ui.set_next_item_align(halign::stretch);
-                    if (ui.button(ch_active ? "Active##ds_ch_u" : "Use Qwen Chat", button_variant::primary)) {
-                        apply_env_buffers_to_config();
-                        set_primary(core::TranslatorProvider::dashscope_qwen);
+            {
+                const std::vector<std::string> ch_ids{"qwen-flash", "qwen-turbo", "qwen-plus"};
+                const std::vector<std::string> ch_labels{
+                    "qwen-flash (Recommended · Fast)",
+                    "qwen-turbo",
+                    "qwen-plus (Highest Nuance)",
+                    "Custom model...",
+                };
+                int ch_sel = 3;
+                if (!ds_chat_model_custom_) {
+                    for (std::size_t i = 0; i < ch_ids.size(); ++i) {
+                        if (ch_ids[i] == env_dashscope_chat_model_) { ch_sel = static_cast<int>(i); break; }
                     }
                 }
-            }
-            if (auto h = ui.hstack("##ds_ch_presets", {.gap = tokens::space_xs, .align_y = valign::center, .wrap = true})) {
-                {
-                    auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Presets:");
+                if (auto r = ui.row({col_weight(1.0f), col_fixed(76.0f), col_fixed(108.0f)}, tokens::space_sm, valign::center)) {
+                    ui.set_next_item_width(-1.0f);
+                    if (ui.combo("##ds_ch_cb", ch_sel, item_list{ch_labels})) {
+                        if (ch_sel == 3) {
+                            ds_chat_model_custom_ = true;
+                        } else if (ch_sel >= 0 && ch_sel < 3) {
+                            ds_chat_model_custom_     = false;
+                            env_dashscope_chat_model_ = ch_ids[static_cast<std::size_t>(ch_sel)];
+                        }
+                    }
+                    ui.row_next();
+                    ui.set_next_item_align(halign::stretch);
+                    if (ui.button("Test##ds_ch", button_variant::outline)) {
+                        dispatch_test(core::TranslatorProvider::dashscope_qwen);
+                    }
+                    ui.row_next();
+                    {
+                        auto d = ui.disabled_if(ch_active);
+                        ui.set_next_item_align(halign::stretch);
+                        if (ui.button(ch_active ? "Active##ds_ch_u" : "Use Qwen Chat", button_variant::primary)) {
+                            apply_env_buffers_to_config();
+                            set_primary(core::TranslatorProvider::dashscope_qwen);
+                        }
+                    }
                 }
-                if (ui.button("qwen-flash", button_variant::subtle)) { env_dashscope_chat_model_ = "qwen-flash"; }
-                if (ui.button("qwen-turbo", button_variant::subtle)) { env_dashscope_chat_model_ = "qwen-turbo"; }
-                if (ui.button("qwen-plus", button_variant::subtle)) { env_dashscope_chat_model_ = "qwen-plus"; }
+                if (ch_sel == 3) {
+                    ui.set_next_item_width(-1.0f);
+                    (void)ui.input_text("##ds_ch_m", env_dashscope_chat_model_, "qwen-flash");
+                }
             }
         }
 
@@ -566,7 +627,7 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 }
             }
 
-            if (auto r = ui.row({col_weight(1.0f), col_weight(1.2f), col_weight(0.8f)}, tokens::space_md)) {
+            if (auto r = ui.row({col_weight(1.0f), col_weight(1.2f), col_weight(0.95f)}, tokens::space_md)) {
                 {
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_dim("API Key");
@@ -584,39 +645,44 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 ui.row_next();
                 {
                     auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Model");
+                    ui.text_dim(!cu_models.models.empty()
+                                    ? std::format("Model ({} live)", cu_models.models.size())
+                                    : "Model");
                 }
                 ui.set_next_item_width(-1.0f);
-                (void)ui.input_text("##cmod", env_custom_model_, "qwen/qwen3-32b");
+                if (!cu_models.models.empty() && !custom_model_custom_) {
+                    std::vector<std::string> cu_labels = cu_models.models;
+                    int cu_sel = -1;
+                    for (std::size_t i = 0; i < cu_models.models.size(); ++i) {
+                        if (cu_models.models[i] == env_custom_model_) {
+                            cu_sel = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    const int cu_custom_idx = static_cast<int>(cu_labels.size());
+                    cu_labels.emplace_back("Custom model...");
+                    if (cu_sel < 0) { cu_sel = cu_custom_idx; }
+                    if (ui.combo("##cu_live_models", cu_sel, item_list{cu_labels})) {
+                        if (cu_sel == cu_custom_idx) {
+                            custom_model_custom_ = true;
+                        } else if (cu_sel >= 0 && cu_sel < cu_custom_idx) {
+                            env_custom_model_ = cu_models.models[static_cast<std::size_t>(cu_sel)];
+                        }
+                    }
+                } else {
+                    (void)ui.input_text("##cmod", env_custom_model_, "qwen/qwen3-32b");
+                }
+            }
+            if (!cu_models.models.empty() && custom_model_custom_) {
+                if (ui.button("Back to Live Model Dropdown", button_variant::subtle)) {
+                    custom_model_custom_ = false;
+                }
             }
             if (cu_models.loading) {
                 if (auto h = ui.hstack("##cu_m_load", {.gap = tokens::space_sm, .align_y = valign::center})) {
                     ui.spinner(12.0f, pal.accent);
                     auto cf = ui.with_font(fonts_.caption);
-                    ui.text_dim("Fetching available models...");
-                }
-            } else if (!cu_models.models.empty()) {
-                for (std::size_t i = 0; i < cu_models.models.size(); ++i) {
-                    if (cu_models.models[i] == env_custom_model_) {
-                        custom_fetched_idx_ = static_cast<int>(i);
-                        break;
-                    }
-                }
-                custom_fetched_idx_ = std::clamp(custom_fetched_idx_, 0,
-                                                 static_cast<int>(cu_models.models.size()) - 1);
-                if (auto r = ui.row({col_weight(1.0f), col_fixed(156.0f)}, tokens::space_sm, valign::center)) {
-                    ui.set_next_item_width(-1.0f);
-                    if (ui.combo("##cu_live_models", custom_fetched_idx_, item_list{cu_models.models})) {
-                        if (custom_fetched_idx_ >= 0 &&
-                            custom_fetched_idx_ < static_cast<int>(cu_models.models.size())) {
-                            env_custom_model_ = cu_models.models[static_cast<std::size_t>(custom_fetched_idx_)];
-                        }
-                    }
-                    ui.row_next();
-                    {
-                        auto cf = ui.with_font(fonts_.caption);
-                        ui.text_dim(std::format("{} live models", cu_models.models.size()));
-                    }
+                    ui.text_dim("Fetching available models..");
                 }
             }
             if (!cu_models.error.empty()) {

@@ -4,6 +4,7 @@
 #include "core/text.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <format>
 
@@ -154,6 +155,55 @@ bool decode_pair_profile(std::string_view raw, LanguagePairProfile& out)
     return true;
 }
 
+std::string encode_vr_transform(const VrTransformConfig& t)
+{
+    return std::format("{:.4f}|{:.4f}|{:.4f}|{:.2f}|{:.2f}|{:.2f}|{:.3f}|{:.3f}",
+                       t.pos_x, t.pos_y, t.pos_z,
+                       t.rot_pitch, t.rot_yaw, t.rot_roll,
+                       t.width_m, t.curvature);
+}
+
+bool decode_vr_transform(std::string_view raw, VrTransformConfig& out)
+{
+    std::vector<std::string_view> parts;
+    std::size_t                   pos = 0;
+    while (pos <= raw.size()) {
+        std::size_t bar = raw.find('|', pos);
+        if (bar == std::string_view::npos) {
+            parts.push_back(raw.substr(pos));
+            break;
+        }
+        parts.push_back(raw.substr(pos, bar - pos));
+        pos = bar + 1;
+    }
+    if (parts.size() < 8) { return false; }
+
+    auto parse_f = [](std::string_view sv, float& dst) -> bool {
+        float val = 0.0f;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) { return false; }
+        dst = val;
+        return true;
+    };
+
+    VrTransformConfig t{};
+    if (!parse_f(parts[0], t.pos_x) || !parse_f(parts[1], t.pos_y) || !parse_f(parts[2], t.pos_z) ||
+        !parse_f(parts[3], t.rot_pitch) || !parse_f(parts[4], t.rot_yaw) || !parse_f(parts[5], t.rot_roll) ||
+        !parse_f(parts[6], t.width_m) || !parse_f(parts[7], t.curvature)) {
+        return false;
+    }
+    t.pos_x     = std::clamp(t.pos_x, -5.0f, 5.0f);
+    t.pos_y     = std::clamp(t.pos_y, -3.0f, 5.0f);
+    t.pos_z     = std::clamp(t.pos_z, -5.0f, 5.0f);
+    t.rot_pitch = std::clamp(t.rot_pitch, -180.0f, 180.0f);
+    t.rot_yaw   = std::clamp(t.rot_yaw, -180.0f, 180.0f);
+    t.rot_roll  = std::clamp(t.rot_roll, -180.0f, 180.0f);
+    t.width_m   = std::clamp(t.width_m, 0.12f, 2.50f);
+    t.curvature = std::clamp(t.curvature, 0.0f, 0.85f);
+    out         = t;
+    return true;
+}
+
 } // namespace
 
 void Settings::apply_performance_profile(int profile, unsigned logical_cpus)
@@ -211,17 +261,11 @@ void Settings::save_current_pair_profile()
     prof.mic_asr_id      = active_whisper_id;
     prof.peer_asr_id     = active_peer_asr_id;
     prof.tts_voice       = tts_voice;
-    if (tts_setup_mode == 1) {
-        prof.tts_provider = tts_provider;
-        prof.tts_model_id = tts_sherpa_model_id;
-    }
+    prof.tts_provider    = tts_provider;
+    prof.tts_model_id    = tts_sherpa_model_id;
 
     for (auto& existing : pair_profiles) {
         if (existing.pair_key == key) {
-            if (tts_setup_mode != 1) {
-                prof.tts_provider = existing.tts_provider;
-                prof.tts_model_id = existing.tts_model_id;
-            }
             existing = std::move(prof);
             return;
         }
@@ -242,7 +286,7 @@ bool Settings::apply_pair_profile(std::string_view my_lang, std::string_view tar
             if (!prof.mic_asr_id.empty()) { active_whisper_id = prof.mic_asr_id; }
             active_peer_asr_id = prof.peer_asr_id;
             tts_voice          = prof.tts_voice;
-            if (tts_setup_mode == 1 && prof.tts_provider >= 0) {
+            if (prof.tts_provider >= 0) {
                 tts_provider        = prof.tts_provider;
                 tts_sherpa_model_id = prof.tts_model_id;
             }
@@ -290,6 +334,24 @@ bool Settings::load(std::string_view path)
     hud_w        = std::clamp(cfg.get_int("hud", "w", hud_w), 260, 2560);
     hud_h        = std::clamp(cfg.get_int("hud", "h", hud_h), 120, 1440);
     hud_opacity  = std::clamp(cfg.get_float("hud", "opacity", hud_opacity), 0.25f, 1.0f);
+
+    vr_overlay_enabled = cfg.get_bool("vr_overlay", "enabled", vr_overlay_enabled);
+    vr_overlay_anchor  = static_cast<VrAnchorMode>(
+        std::clamp(cfg.get_int("vr_overlay", "anchor", static_cast<int>(vr_overlay_anchor)), 0, 4));
+    vr_overlay_opacity          = std::clamp(cfg.get_float("vr_overlay", "opacity", vr_overlay_opacity), 0.15f, 1.0f);
+    vr_overlay_font_delta       = std::clamp(cfg.get_int("vr_overlay", "font_delta", vr_overlay_font_delta), -1, 1);
+    vr_overlay_gaze_fade        = cfg.get_bool("vr_overlay", "gaze_fade", vr_overlay_gaze_fade);
+    vr_overlay_gaze_min_opacity = std::clamp(cfg.get_float("vr_overlay", "gaze_min_opacity", vr_overlay_gaze_min_opacity), 0.0f, 0.90f);
+    vr_overlay_smooth_speed     = std::clamp(cfg.get_float("vr_overlay", "smooth_speed", vr_overlay_smooth_speed), 1.0f, 20.0f);
+    vr_overlay_auto_hide_sec    = std::clamp(cfg.get_int("vr_overlay", "auto_hide_sec", vr_overlay_auto_hide_sec), 0, 120);
+    vr_overlay_world_grab       = cfg.get_bool("vr_overlay", "world_grab", vr_overlay_world_grab);
+    for (std::size_t i = 0; i < vr_transforms.size(); ++i) {
+        const auto raw = cfg.get("vr_overlay", std::format("anchor_{}", i));
+        VrTransformConfig parsed{};
+        if (!raw.empty() && decode_vr_transform(raw, parsed)) {
+            vr_transforms[i] = parsed;
+        }
+    }
 
     mic_device_id     = std::string{cfg.get("audio", "mic_device_id", mic_device_id)};
     speaker_device_id = std::string{cfg.get("audio", "speaker_device_id", speaker_device_id)};
@@ -422,6 +484,11 @@ bool Settings::load(std::string_view path)
     tts_output_device        = std::string{cfg.get("tts", "output_device", tts_output_device)};
     tts_volume               = std::clamp(cfg.get_float("tts", "volume", tts_volume), 0.0f, 1.0f);
     tts_speed                = std::clamp(cfg.get_float("tts", "speed", tts_speed), 0.6f, 1.6f);
+    tts_voicevox_intonation     = std::clamp(cfg.get_float("tts", "voicevox_intonation", tts_voicevox_intonation), 0.5f, 1.6f);
+    tts_voicevox_pitch          = std::clamp(cfg.get_float("tts", "voicevox_pitch", tts_voicevox_pitch), -0.15f, 0.15f);
+    tts_voicevox_pause_scale    = std::clamp(cfg.get_float("tts", "voicevox_pause_scale", tts_voicevox_pause_scale), 0.5f, 2.0f);
+    tts_voicevox_tempo_dynamics = std::clamp(cfg.get_float("tts", "voicevox_tempo_dynamics", tts_voicevox_tempo_dynamics), 0.5f, 2.0f);
+    tts_voicevox_upspeak        = cfg.get_bool("tts", "voicevox_upspeak", tts_voicevox_upspeak);
     tts_sherpa_model_id      = std::string{cfg.get("tts", "sherpa_model_id", tts_sherpa_model_id)};
     tts_sherpa_threads       = std::clamp(cfg.get_int("tts", "sherpa_threads", tts_sherpa_threads), 1, 8);
     tts_sherpa_steps         = std::clamp(cfg.get_int("tts", "sherpa_steps", tts_sherpa_steps), 1, 16);
@@ -468,6 +535,19 @@ bool Settings::save(std::string_view path) const
     cfg.set_int("hud", "w", hud_w);
     cfg.set_int("hud", "h", hud_h);
     cfg.set_float("hud", "opacity", hud_opacity);
+
+    cfg.set_bool("vr_overlay", "enabled", vr_overlay_enabled);
+    cfg.set_int("vr_overlay", "anchor", static_cast<int>(vr_overlay_anchor));
+    cfg.set_float("vr_overlay", "opacity", vr_overlay_opacity);
+    cfg.set_int("vr_overlay", "font_delta", vr_overlay_font_delta);
+    cfg.set_bool("vr_overlay", "gaze_fade", vr_overlay_gaze_fade);
+    cfg.set_float("vr_overlay", "gaze_min_opacity", vr_overlay_gaze_min_opacity);
+    cfg.set_float("vr_overlay", "smooth_speed", vr_overlay_smooth_speed);
+    cfg.set_int("vr_overlay", "auto_hide_sec", vr_overlay_auto_hide_sec);
+    cfg.set_bool("vr_overlay", "world_grab", vr_overlay_world_grab);
+    for (std::size_t i = 0; i < vr_transforms.size(); ++i) {
+        cfg.set("vr_overlay", std::format("anchor_{}", i), encode_vr_transform(vr_transforms[i]));
+    }
 
     cfg.set("audio", "mic_device_id", mic_device_id);
     cfg.set("audio", "speaker_device_id", speaker_device_id);
@@ -558,6 +638,11 @@ bool Settings::save(std::string_view path) const
     cfg.set("tts", "output_device", tts_output_device);
     cfg.set_float("tts", "volume", tts_volume);
     cfg.set_float("tts", "speed", tts_speed);
+    cfg.set_float("tts", "voicevox_intonation", tts_voicevox_intonation);
+    cfg.set_float("tts", "voicevox_pitch", tts_voicevox_pitch);
+    cfg.set_float("tts", "voicevox_pause_scale", tts_voicevox_pause_scale);
+    cfg.set_float("tts", "voicevox_tempo_dynamics", tts_voicevox_tempo_dynamics);
+    cfg.set_bool("tts", "voicevox_upspeak", tts_voicevox_upspeak);
     cfg.set("tts", "sherpa_model_id", tts_sherpa_model_id);
     cfg.set_int("tts", "sherpa_threads", tts_sherpa_threads);
     cfg.set_int("tts", "sherpa_steps", tts_sherpa_steps);

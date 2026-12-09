@@ -56,6 +56,14 @@ struct OpenCodeModelsState {
     std::string              error;
 };
 
+struct TtsRemoteVoicesState {
+    bool                               loading{};
+    int                                provider{};
+    std::string                        endpoint_url;
+    std::vector<audio::RemoteTtsVoice> voices;
+    std::string                        error;
+};
+
 struct ProviderTestReport {
     bool                     has_result{};
     bool                     running{};
@@ -91,10 +99,18 @@ struct PipelineSnapshot {
     int           osc_active_recv_port{9001};
     std::string   osc_query_summary;
     bool                     tts_speaking{};
+    bool                     tts_synthesizing{};
     std::string              tts_error;
     std::string              tts_backend_label;
+    std::string              tts_status_text;
+    std::string              tts_resolved_model_id;
+    std::string              tts_loaded_model_id;
     bool                     tts_local_loaded{};
+    bool                     tts_local_loading{};
     bool                     tts_sidecar_running{};
+    bool                     tts_sidecar_starting{};
+    std::string              tts_sidecar_health_url;
+    std::string              tts_sidecar_status;
     bool                     tts_passthrough_active{};
     std::vector<std::string> tts_sherpa_speakers;
     bool                     vrchat_running{};
@@ -178,6 +194,8 @@ public:
     [[nodiscard]] OpenCodeModelsState opencode_models_snapshot() const;
     void fetch_custom_models_async();
     [[nodiscard]] OpenCodeModelsState custom_models_snapshot() const;
+    void fetch_remote_tts_voices_async(bool ensure_sidecar = false, bool report_errors = false);
+    [[nodiscard]] TtsRemoteVoicesState remote_tts_voices_snapshot() const;
     void test_tts(std::string sample_text, std::string lang_code);
     void stop_tts();
     void toggle_tts_passthrough();
@@ -306,6 +324,7 @@ private:
     std::atomic<float>        last_peer_rms_{0.0f};
     std::atomic<float>        last_mic_rms_{0.0f};
     std::atomic<bool>         peer_auto_detect_lang_{false};
+    std::atomic<bool>         tts_echo_guard_{true};
 
     AsrStreamWorker mic_asr_;
     AsrStreamWorker peer_asr_;
@@ -347,6 +366,7 @@ private:
     ProviderTestReport                 provider_test_;
     OpenCodeModelsState                opencode_models_;
     OpenCodeModelsState                custom_models_;
+    TtsRemoteVoicesState               remote_tts_voices_;
     std::string                        voice_draft_;
     std::uint64_t                      next_id_{1};
     std::vector<TranslateWorker>       translate_workers_;

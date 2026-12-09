@@ -671,9 +671,14 @@ void Coordinator::configure_tts()
     tcfg.model                 = settings_.tts_openai_model;
     tcfg.api_key               = env_.openai_compat_api_key;
     tcfg.output_device_name    = settings_.tts_output_device;
-    tcfg.volume                = settings_.tts_volume;
-    tcfg.speed                 = settings_.tts_speed;
-    tcfg.wait_for_peer_silence = settings_.tts_wait_for_peer_silence;
+    tcfg.volume                  = settings_.tts_volume;
+    tcfg.speed                   = settings_.tts_speed;
+    tcfg.voicevox_intonation     = settings_.tts_voicevox_intonation;
+    tcfg.voicevox_pitch          = settings_.tts_voicevox_pitch;
+    tcfg.voicevox_pause_scale    = settings_.tts_voicevox_pause_scale;
+    tcfg.voicevox_tempo_dynamics = settings_.tts_voicevox_tempo_dynamics;
+    tcfg.voicevox_upspeak        = settings_.tts_voicevox_upspeak;
+    tcfg.wait_for_peer_silence   = settings_.tts_wait_for_peer_silence;
 
     tcfg.sherpa_dll_path      = models_.sherpa_dll_path();
     tcfg.sherpa_model_id      = resolved_tts_id;
@@ -699,12 +704,41 @@ void Coordinator::configure_tts()
             prov == 2 ? settings_.tts_voicevox_url : settings_.tts_openai_url, prov);
     }
 
+    const std::string tts_dev_lo = core::text::to_lower_ascii(settings_.tts_output_device);
+    const bool        tts_is_vac =
+        tts_dev_lo.find("virtual audio cable") != std::string::npos ||
+        tts_dev_lo.find("cable input") != std::string::npos ||
+        tts_dev_lo.find("vb-audio") != std::string::npos ||
+        (tts_dev_lo.find("voicemeeter") != std::string::npos && tts_dev_lo.find("input") != std::string::npos);
+    tts_echo_guard_.store(!tts_is_vac, std::memory_order_release);
+
+    const std::string running_sc_health = tts_.active_sidecar_health_url();
+    const std::string active_endpoint   = (prov == 2) ? settings_.tts_voicevox_url
+                                        : (prov == 3) ? settings_.tts_openai_url
+                                                      : std::string{};
+    const bool sidecar_still_valid =
+        (prov == 2 || prov == 3) &&
+        settings_.tts_sidecar_enabled &&
+        audio::tts_sidecar_matches_endpoint(running_sc_health, tcfg.sidecar_opts.health_url) &&
+        audio::tts_sidecar_matches_endpoint(running_sc_health, active_endpoint);
+
     tts_.configure(std::move(tcfg));
+    if ((tts_.is_sidecar_running() || tts_.is_sidecar_starting()) && !sidecar_still_valid && !running_sc_health.empty()) {
+        spawn_translate_worker([this, stale = running_sc_health] {
+            tts_.stop_sidecar_if_matching(stale);
+            push_wake();
+        });
+    }
     if (prov != 0) {
         tts_.start();
     } else {
         tts_.cancel_all();
-        tts_.unload_local_model();
+        if (tts_.is_local_model_loaded()) {
+            spawn_translate_worker([this] {
+                tts_.unload_local_model();
+                push_wake();
+            });
+        }
     }
 }
 
@@ -756,14 +790,14 @@ void Coordinator::apply_audio_and_osc_settings()
         tts_dev_lo.find("cable input") != std::string::npos ||
         tts_dev_lo.find("vb-audio") != std::string::npos ||
         (tts_dev_lo.find("voicemeeter") != std::string::npos && tts_dev_lo.find("input") != std::string::npos);
-    const bool  tts_echo_guard = !tts_is_virtual_cable;
+    tts_echo_guard_.store(!tts_is_virtual_cable, std::memory_order_release);
 
     {
         const std::lock_guard lock{mic_vad_mu_};
         mic_ns_.set_level(static_cast<audio::NoiseSuppressionLevel>(
             std::clamp(settings_.mic_noise_suppression, 0, 3)));
         mic_seg_.configure(mic_vp, {
-            .evaluate_probs = [this, echo_guard_on, echo_boost, tts_echo_guard](std::span<const float> s, std::vector<float>& probs) {
+            .evaluate_probs = [this, echo_guard_on, echo_boost](std::span<const float> s, std::vector<float>& probs) {
                 if (mic_ten_vad_ && mic_ten_vad_->is_loaded()) {
                     (void)mic_ten_vad_->evaluate(s, probs);
                 } else if (mic_vad_model_ && mic_vad_model_->is_loaded()) {
@@ -783,7 +817,7 @@ void Coordinator::apply_audio_and_osc_settings()
                     const std::int64_t last_ms    = last_peer_voice_ms_.load(std::memory_order_acquire);
                     const std::int64_t last_tts   = tts_.last_spoken_ms();
                     // Only engage TTS Echo Guard when TTS plays through physical speakers (never when routed to a Virtual Audio Cable).
-                    const bool         tts_active = tts_echo_guard &&
+                    const bool         tts_active = tts_echo_guard_.load(std::memory_order_acquire) &&
                                                     (tts_.is_speaking() ||
                                                      (last_tts > 0 && (now_ms - last_tts) <= 800));
                     const bool peer_active = peer_speaking_atomic_.load(std::memory_order_acquire) ||
@@ -1820,6 +1854,116 @@ OpenCodeModelsState Coordinator::custom_models_snapshot() const
     return custom_models_;
 }
 
+void Coordinator::fetch_remote_tts_voices_async(bool ensure_sidecar, bool report_errors)
+{
+    const int prov = std::clamp(settings_.tts_provider, 0, 4);
+    if (prov != 2 && prov != 3) { return; }
+
+    if (ensure_sidecar) {
+        configure_tts();
+    }
+
+    std::string base = (prov == 2) ? settings_.tts_voicevox_url : settings_.tts_openai_url;
+    base = std::string{core::text::trim(base)};
+    while (!base.empty() && base.back() == '/') { base.pop_back(); }
+    if (base.empty()) { return; }
+
+    {
+        const std::lock_guard lock{state_mu_};
+        if (remote_tts_voices_.loading &&
+            remote_tts_voices_.provider == prov &&
+            remote_tts_voices_.endpoint_url == base) {
+            return;
+        }
+        if (remote_tts_voices_.provider != prov || remote_tts_voices_.endpoint_url != base) {
+            remote_tts_voices_.voices.clear();
+        }
+        remote_tts_voices_.loading      = true;
+        remote_tts_voices_.provider     = prov;
+        remote_tts_voices_.endpoint_url = base;
+        remote_tts_voices_.error.clear();
+    }
+    push_wake();
+
+    const bool        show_errors = report_errors || ensure_sidecar;
+    const std::string api_key     = env_.openai_compat_api_key;
+    spawn_translate_worker([this, prov, base, api_key, ensure_sidecar, show_errors] {
+        TtsRemoteVoicesState next{};
+        next.loading      = false;
+        next.provider     = prov;
+        next.endpoint_url = base;
+
+        std::string sc_err;
+        if (ensure_sidecar) {
+            (void)tts_.ensure_sidecar_running(&sc_err);
+        }
+
+        const int timeout_ms = ensure_sidecar ? 10000 : 2500;
+        if (prov == 2) {
+            const std::string url  = base + "/speakers";
+            const auto        resp = core::http_get_headers(url, {{"Accept", "application/json"}}, "VRC-RTT/0.1", timeout_ms);
+            if (!resp.ok()) {
+                if (show_errors) {
+                    next.error = !sc_err.empty()
+                        ? sc_err
+                        : (resp.error.empty()
+                               ? std::format("TTS server returned HTTP {} on /speakers", resp.status_code)
+                               : std::format("Could not reach TTS server at {}", base));
+                }
+            } else {
+                next.voices = audio::parse_voicevox_speakers_json(resp.body);
+                if (next.voices.empty() && show_errors) {
+                    next.error = "Server responded, but returned 0 speakers";
+                } else if (!next.voices.empty()) {
+                    core::log::info("TTS", "Loaded {} voices from {}", next.voices.size(), url);
+                }
+            }
+        } else if (prov == 3) {
+            std::string url = base;
+            if (url.ends_with("/audio/speech")) {
+                url.erase(url.size() - std::string_view{"/audio/speech"}.size());
+            }
+            url += "/audio/voices";
+            std::vector<std::pair<std::string, std::string>> headers{{"Accept", "application/json"}};
+            if (!api_key.empty()) {
+                headers.emplace_back("Authorization", "Bearer " + api_key);
+            }
+            const auto resp = core::http_get_headers(url, headers, "VRC-RTT/0.1", timeout_ms);
+            if (!resp.ok()) {
+                if (show_errors) {
+                    next.error = !sc_err.empty()
+                        ? sc_err
+                        : std::format("Endpoint {} does not expose /audio/voices (using built-in voice list)", base);
+                }
+            } else {
+                next.voices = audio::parse_openai_voices_json(resp.body);
+                if (!next.voices.empty()) {
+                    core::log::info("TTS", "Loaded {} voices from {}", next.voices.size(), url);
+                }
+            }
+        }
+
+        {
+            const std::lock_guard lock{state_mu_};
+            if (remote_tts_voices_.provider == next.provider &&
+                remote_tts_voices_.endpoint_url == next.endpoint_url) {
+                remote_tts_voices_.loading = false;
+                remote_tts_voices_.error   = std::move(next.error);
+                if (!next.voices.empty()) {
+                    remote_tts_voices_.voices = std::move(next.voices);
+                }
+            }
+        }
+        push_wake();
+    });
+}
+
+TtsRemoteVoicesState Coordinator::remote_tts_voices_snapshot() const
+{
+    const std::lock_guard lock{state_mu_};
+    return remote_tts_voices_;
+}
+
 void Coordinator::test_tts(std::string sample_text, std::string lang_code)
 {
     if (settings_.tts_provider == 0) { return; }
@@ -1950,6 +2094,9 @@ bool Coordinator::delete_model_safely(std::string_view id, std::string* err_out)
     if (const auto* e = models_.find(id); e != nullptr && e->kind == core::ModelKind::tts_model) {
         tts_.unload_local_model();
     }
+    if (const auto* e = models_.find(id); e != nullptr && e->kind == core::ModelKind::tts_server) {
+        tts_.stop_sidecar();
+    }
     if (id == "sherpa-runtime") {
         unload_sherpa_locked();
     }
@@ -1996,15 +2143,26 @@ PipelineSnapshot Coordinator::snapshot() const
     s.osc_active_recv_port  = osc_.active_recv_port();
     s.osc_query_summary     = osc_.osc_query_status().summary;
     s.tts_speaking          = tts_.is_speaking();
+    s.tts_synthesizing      = tts_.is_synthesizing();
     s.tts_error             = tts_.last_error();
-    switch (std::clamp(settings_.tts_provider, 0, 4)) {
+    const int tts_prov      = std::clamp(settings_.tts_provider, 0, 4);
+    switch (tts_prov) {
     case 0: s.tts_backend_label = "Off"; break;
     case 1: s.tts_backend_label = "Windows Voice"; break;
-    case 2: s.tts_backend_label = tts_.is_sidecar_running() ? "VOICEVOX (Sidecar)" : "VOICEVOX"; break;
+    case 2: {
+        const bool is_aivis = (settings_.tts_voicevox_url.find("10101") != std::string::npos);
+        const char* base_lbl = is_aivis ? "AivisSpeech" : "VOICEVOX";
+        s.tts_backend_label = tts_.is_sidecar_starting() ? std::format("{} (Starting)", base_lbl)
+                            : tts_.is_sidecar_running()  ? std::format("{} (Running)", base_lbl)
+                                                         : std::string{base_lbl};
+        break;
+    }
     case 3:
-        s.tts_backend_label = tts_.is_sidecar_running()
-                                  ? std::format("{} (Sidecar)", settings_.tts_openai_model)
-                                  : settings_.tts_openai_model;
+        s.tts_backend_label = tts_.is_sidecar_starting()
+                                  ? std::format("{} (Starting)", settings_.tts_openai_model)
+                                  : (tts_.is_sidecar_running()
+                                         ? std::format("{} (Running)", settings_.tts_openai_model)
+                                         : settings_.tts_openai_model);
         break;
     case 4: {
         const int         dir     = std::clamp(settings_.tts_direction, 0, 2);
@@ -2019,13 +2177,44 @@ PipelineSnapshot Coordinator::snapshot() const
         } else {
             s.tts_backend_label = "Sherpa Local";
         }
+        s.tts_resolved_model_id = mid;
         break;
     }
     }
     s.tts_local_loaded       = tts_.is_local_model_loaded();
+    s.tts_local_loading      = tts_.is_local_model_loading();
+    s.tts_loaded_model_id    = tts_.sherpa_loaded_model_id();
     s.tts_sidecar_running    = tts_.is_sidecar_running();
+    s.tts_sidecar_starting   = tts_.is_sidecar_starting();
+    s.tts_sidecar_health_url = tts_.active_sidecar_health_url();
+    s.tts_sidecar_status     = tts_.sidecar_status_text();
     s.tts_passthrough_active = settings_.tts_mic_passthrough;
-    s.tts_sherpa_speakers    = tts_.sherpa_voice_labels();
+    if (tts_prov == 0) {
+        s.tts_status_text = "Off";
+    } else if (s.tts_passthrough_active) {
+        s.tts_status_text = "Paused (Mic Passthrough)";
+    } else if (s.tts_sidecar_starting) {
+        s.tts_status_text = !s.tts_sidecar_status.empty() ? s.tts_sidecar_status : "Starting TTS sidecar...";
+    } else if (s.tts_local_loading) {
+        s.tts_status_text = "Loading Sherpa voice model...";
+    } else if (s.tts_speaking) {
+        s.tts_status_text = std::format("Speaking · {}", s.tts_backend_label);
+    } else if (s.tts_synthesizing) {
+        s.tts_status_text = std::format("Synthesizing · {}", s.tts_backend_label);
+    } else if (!s.tts_error.empty()) {
+        s.tts_status_text = std::format("Error · {}", s.tts_error);
+    } else if (tts_prov == 4 && !s.tts_local_loaded) {
+        s.tts_status_text = models_.is_tts_runnable(s.tts_resolved_model_id)
+            ? std::format("Standby · {}", s.tts_backend_label)
+            : "Setup needed (install Sherpa TTS)";
+    } else if ((tts_prov == 2 || tts_prov == 3) && settings_.tts_sidecar_enabled && !s.tts_sidecar_running) {
+        s.tts_status_text = std::format("Standby (auto-starts) · {}", s.tts_backend_label);
+    } else {
+        s.tts_status_text = std::format("Ready · {}", s.tts_backend_label);
+    }
+    if (!s.tts_resolved_model_id.empty() && s.tts_loaded_model_id == s.tts_resolved_model_id) {
+        s.tts_sherpa_speakers = tts_.sherpa_voice_labels();
+    }
     s.active_downloads       = models_.active_downloads().size();
     s.mic_status            = mic_cap_.status_label();
     s.peer_status           = peer_cap_.status_label();

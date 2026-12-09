@@ -7,6 +7,7 @@
 #include "core/settings.hpp"
 #include "pipeline/coordinator.hpp"
 #include "platform/hud_window.hpp"
+#include "platform/vr_overlay.hpp"
 #include "platform/window.hpp"
 #include "strata/log.hpp"
 #include "ui/flags.hpp"
@@ -40,7 +41,8 @@ public:
           core::EnvConfig&       env,
           core::Glossary&        glossary,
           core::ModelManager&    models,
-          pipeline::Coordinator& coord);
+          pipeline::Coordinator& coord,
+          platform::VrOverlay*   vr_overlay = nullptr);
 
     void frame(strata::context& ui);
     void init_gpu_assets(strata::d3d11_renderer& renderer);
@@ -84,6 +86,7 @@ private:
     void toggle_mic();
     void toggle_peer();
     void toggle_hud();
+    void toggle_vr_overlay();
     void toggle_compact();
     void reconcile_asr_for_languages(std::string_view prev_mic_asr = {}, std::string_view prev_peer_asr = {});
     void select_language_pair(std::string_view my_code, std::string_view tgt_code);
@@ -93,6 +96,7 @@ private:
 
     platform::Window&      win_;
     platform::HudWindow&   hud_;
+    platform::VrOverlay*   vr_overlay_{nullptr};
     const Theme&           theme_;
     core::Settings&        settings_;
     core::EnvConfig&       env_;
@@ -110,7 +114,7 @@ private:
     int    models_s2t_tab_{0};    // 0 = My Mic S2T, 1 = VRChat Target S2T
     int    models_s2t_filter_{0}; // 0 = Compatible, 1 = All, 2 = Installed
     int    models_llm_filter_{0}; // 0 = All, 1 = Dedicated MT, 2 = Chat LLM, 3 = Installed
-    int    models_tts_filter_{0}; // 0 = All, 1 = Compatible, 2 = Installed
+    int    models_tts_filter_{0}; // 0 = Compatible, 1 = All, 2 = Installed
     int    scale_req_{0};
 
     // Models search buffers
@@ -174,6 +178,22 @@ private:
     int                              tts_sherpa_spk_idx_{0};
     bool                             pending_auto_tts_activate_{false};
     std::string                      pending_auto_tts_model_id_;
+    std::string                      last_tts_voice_probe_key_;
+    bool                             prev_tts_sidecar_running_{false};
+
+    // Cached dropdown lists for zero-typing automation (refreshed on demand)
+    bool                                        target_procs_loaded_{false};
+    std::vector<std::string>                    target_procs_;
+    bool                                        target_proc_custom_{false};
+    bool                                        voice_refs_loaded_{false};
+    std::vector<std::pair<std::string, std::string>> gsv_ref_clips_; // {label, full_path}
+    std::vector<std::string>                    fish_ref_ids_;
+    bool                                        gsv_ref_custom_{false};
+    bool                                        fish_ref_custom_{false};
+    bool                                        oc_model_custom_{false};
+    bool                                        ds_mt_model_custom_{false};
+    bool                                        ds_chat_model_custom_{false};
+    bool                                        custom_model_custom_{false};
 };
 
 } // namespace vrctt::ui

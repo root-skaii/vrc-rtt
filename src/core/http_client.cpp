@@ -7,11 +7,16 @@
 #include <bcrypt.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace vrctt::core {
@@ -79,7 +84,24 @@ CrackedUrl crack_url(std::string_view utf8_url)
 
 std::string format_win32_error(DWORD err)
 {
-    return "WinHTTP error " + std::to_string(err);
+    switch (err) {
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+        return "Cannot connect to server (not running or still starting up) [WinHTTP 12029]";
+    case ERROR_WINHTTP_TIMEOUT:
+        return "Timed out waiting for server response [WinHTTP 12002]";
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        return "Could not resolve server address (check URL or internet) [WinHTTP 12007]";
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+        return "Connection reset or closed by server [WinHTTP 12030]";
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
+        return "Invalid or empty response from server [WinHTTP 12152]";
+    case ERROR_WINHTTP_SECURE_FAILURE:
+        return "SSL/TLS handshake failed [WinHTTP 12175]";
+    case ERROR_WINHTTP_OPERATION_CANCELLED:
+        return "Request cancelled";
+    default:
+        return "Network error (WinHTTP " + std::to_string(err) + ")";
+    }
 }
 
 void apply_headers(HINTERNET req, const std::vector<std::pair<std::string, std::string>>& headers)
@@ -183,10 +205,12 @@ void CancelableDownload::request_cancel() noexcept
 {
     cancel.store(true, std::memory_order_release);
     const std::lock_guard lock{g_cancel_mu};
-    if (active_request != nullptr) {
-        ::WinHttpCloseHandle(static_cast<HINTERNET>(active_request));
-        active_request = nullptr;
+    for (void* h : active_requests) {
+        if (h != nullptr) {
+            ::WinHttpCloseHandle(static_cast<HINTERNET>(h));
+        }
     }
+    active_requests.clear();
 }
 
 HttpResponse http_get_headers(std::string_view url,
@@ -468,11 +492,167 @@ SseResult http_post_sse(std::string_view url,
     return out;
 }
 
-DownloadResult http_download_file(std::string_view url,
-                                    std::string_view dest_path,
-                                    const std::function<void(std::uint64_t done, std::uint64_t total)>& on_progress,
-                                    CancelableDownload& control,
-                                    int timeout_ms)
+namespace {
+
+void enable_fast_winhttp_options(HINTERNET session) noexcept
+{
+    if (!session) { return; }
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+    DWORD proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+    (void)::WinHttpSetOption(session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &proto, sizeof(proto));
+#endif
+    DWORD max_conns = 16;
+    (void)::WinHttpSetOption(session, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
+}
+
+struct ScopedActiveRequest {
+    CancelableDownload& ctrl;
+    HINTERNET           h{nullptr};
+
+    ScopedActiveRequest(CancelableDownload& c, HINTERNET req) noexcept : ctrl{c}
+    {
+        const std::lock_guard lock{g_cancel_mu};
+        if (ctrl.cancel.load(std::memory_order_acquire)) {
+            if (req != nullptr) { ::WinHttpCloseHandle(req); }
+            return;
+        }
+        h = req;
+        if (h != nullptr) {
+            ctrl.active_requests.push_back(h);
+        }
+    }
+    ~ScopedActiveRequest() { close(); }
+    ScopedActiveRequest(const ScopedActiveRequest&)            = delete;
+    ScopedActiveRequest& operator=(const ScopedActiveRequest&) = delete;
+
+    void close() noexcept
+    {
+        if (h == nullptr) { return; }
+        HINTERNET to_close = nullptr;
+        {
+            const std::lock_guard lock{g_cancel_mu};
+            auto it = std::find(ctrl.active_requests.begin(), ctrl.active_requests.end(), static_cast<void*>(h));
+            if (it != ctrl.active_requests.end()) {
+                ctrl.active_requests.erase(it);
+                to_close = h;
+            }
+            h = nullptr;
+        }
+        if (to_close != nullptr) {
+            ::WinHttpCloseHandle(to_close);
+        }
+    }
+};
+
+std::uint64_t fnv1a_64(std::string_view s) noexcept
+{
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct RangeProbeResult {
+    bool          supported{};
+    bool          cancelled{};
+    int           status_code{};
+    std::uint64_t total_size{};
+    std::string   final_url;
+    std::string   error;
+};
+
+RangeProbeResult probe_range_download(std::string_view url, CancelableDownload& control, int timeout_ms)
+{
+    RangeProbeResult out;
+    const CrackedUrl u = crack_url(url);
+    if (!u.valid) {
+        out.error = "Invalid URL";
+        return out;
+    }
+
+    HandleGuard session{::WinHttpOpen(L"VRC-RTT-Downloader/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    if (!session.h) {
+        out.error = format_win32_error(::GetLastError());
+        return out;
+    }
+    enable_fast_winhttp_options(session.h);
+    ::WinHttpSetTimeouts(session.h, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+    HandleGuard conn{::WinHttpConnect(session.h, u.host.c_str(), u.port, 0)};
+    if (!conn.h) {
+        out.error = format_win32_error(::GetLastError());
+        return out;
+    }
+
+    const DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET   raw   = ::WinHttpOpenRequest(conn.h, L"GET", u.path_query.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!raw) {
+        out.error = format_win32_error(::GetLastError());
+        return out;
+    }
+    ScopedActiveRequest req{control, raw};
+    if (!req.h) {
+        out.cancelled = true;
+        return out;
+    }
+
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    ::WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    static constexpr wchar_t kRangeProbeHdr[] = L"Range: bytes=0-0\r\n";
+    if (!::WinHttpSendRequest(req.h, kRangeProbeHdr, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !::WinHttpReceiveResponse(req.h, nullptr)) {
+        const DWORD err = ::GetLastError();
+        if (control.cancel.load(std::memory_order_acquire)) {
+            out.cancelled = true;
+        } else {
+            out.error = format_win32_error(err);
+        }
+        return out;
+    }
+
+    DWORD code = 0;
+    DWORD sz   = sizeof(code);
+    if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                              WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX)) {
+        out.status_code = static_cast<int>(code);
+    }
+
+    if (out.status_code == 206) {
+        wchar_t cr_buf[128]{};
+        DWORD   cr_sz = sizeof(cr_buf);
+        if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                  cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX)) {
+            out.total_size = parse_content_range_total(text::narrow(cr_buf));
+        }
+        if (out.total_size > 0) {
+            out.supported = true;
+            DWORD url_bytes = 0;
+            ::WinHttpQueryOption(req.h, WINHTTP_OPTION_URL, nullptr, &url_bytes);
+            if (url_bytes > sizeof(wchar_t)) {
+                std::wstring final_w(url_bytes / sizeof(wchar_t), L'\0');
+                if (::WinHttpQueryOption(req.h, WINHTTP_OPTION_URL, final_w.data(), &url_bytes)) {
+                    while (!final_w.empty() && final_w.back() == L'\0') { final_w.pop_back(); }
+                    out.final_url = text::narrow(final_w);
+                }
+            }
+        }
+    }
+    if (out.final_url.empty()) {
+        out.final_url = std::string{url};
+    }
+    return out;
+}
+
+DownloadResult download_single_stream(std::string_view url,
+                                      const std::filesystem::path& dest_p,
+                                      const std::function<void(std::uint64_t done, std::uint64_t total)>& on_progress,
+                                      CancelableDownload& control,
+                                      int timeout_ms)
 {
     DownloadResult res;
     const CrackedUrl u = crack_url(url);
@@ -481,19 +661,16 @@ DownloadResult http_download_file(std::string_view url,
         return res;
     }
 
-    const std::filesystem::path dest_p{text::widen(dest_path)};
-    if (dest_p.has_parent_path()) {
-        (void)paths::ensure_dir(text::narrow(dest_p.parent_path().wstring()));
-    }
     const std::wstring tmp_w = dest_p.wstring() + L".tmp";
     ::DeleteFileW(tmp_w.c_str());
 
-    HandleGuard session{::WinHttpOpen(L"VRC-RTT-Downloader/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HandleGuard session{::WinHttpOpen(L"VRC-RTT-Downloader/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.h) {
         res.error = format_win32_error(::GetLastError());
         return res;
     }
+    enable_fast_winhttp_options(session.h);
     ::WinHttpSetTimeouts(session.h, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
     HandleGuard conn{::WinHttpConnect(session.h, u.host.c_str(), u.port, 0)};
@@ -502,40 +679,25 @@ DownloadResult http_download_file(std::string_view url,
         return res;
     }
 
-    const DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
+    const DWORD flags   = u.https ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET   raw_req = ::WinHttpOpenRequest(conn.h, L"GET", u.path_query.c_str(), nullptr, WINHTTP_NO_REFERER,
                                                WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!raw_req) {
         res.error = format_win32_error(::GetLastError());
         return res;
     }
-
-    {
-        const std::lock_guard lock{g_cancel_mu};
-        if (control.cancel.load(std::memory_order_acquire)) {
-            ::WinHttpCloseHandle(raw_req);
-            res.cancelled = true;
-            return res;
-        }
-        control.active_request = raw_req;
+    ScopedActiveRequest req{control, raw_req};
+    if (!req.h) {
+        res.cancelled = true;
+        return res;
     }
 
-    auto clear_active = [&] {
-        const std::lock_guard lock{g_cancel_mu};
-        if (control.active_request == raw_req) {
-            ::WinHttpCloseHandle(raw_req);
-            control.active_request = nullptr;
-        }
-        raw_req = nullptr;
-    };
-
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    ::WinHttpSetOption(raw_req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    ::WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
-    if (!::WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !::WinHttpReceiveResponse(raw_req, nullptr)) {
+    if (!::WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !::WinHttpReceiveResponse(req.h, nullptr)) {
         const DWORD err = ::GetLastError();
-        clear_active();
         if (control.cancel.load(std::memory_order_acquire)) {
             res.cancelled = true;
         } else {
@@ -546,12 +708,11 @@ DownloadResult http_download_file(std::string_view url,
 
     DWORD code = 0;
     DWORD sz   = sizeof(code);
-    if (::WinHttpQueryHeaders(raw_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+    if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                               WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX)) {
         res.status_code = static_cast<int>(code);
     }
     if (res.status_code < 200 || res.status_code >= 300) {
-        clear_active();
         res.error = "HTTP " + std::to_string(res.status_code);
         return res;
     }
@@ -559,7 +720,7 @@ DownloadResult http_download_file(std::string_view url,
     std::uint64_t total_bytes = 0;
     wchar_t       len_buf[64]{};
     DWORD         len_sz = sizeof(len_buf);
-    if (::WinHttpQueryHeaders(raw_req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+    if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
                               len_buf, &len_sz, WINHTTP_NO_HEADER_INDEX)) {
         total_bytes = _wcstoui64(len_buf, nullptr, 10);
     }
@@ -567,16 +728,16 @@ DownloadResult http_download_file(std::string_view url,
     FILE* fp = nullptr;
     _wfopen_s(&fp, tmp_w.c_str(), L"wb");
     if (fp == nullptr) {
-        clear_active();
         res.error = "Cannot open temp file for writing";
         return res;
     }
+    (void)std::setvbuf(fp, nullptr, _IOFBF, 512u * 1024u);
 
-    std::array<char, 65536> buf{};
-    std::uint64_t           written   = 0;
-    bool                    read_ok   = true;
-    auto                    last_prog = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
-    constexpr auto          k_prog_interval = std::chrono::milliseconds(40);
+    std::vector<char> buf(256u * 1024u);
+    std::uint64_t     written         = 0;
+    bool              read_ok         = true;
+    auto              last_prog       = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+    constexpr auto    k_prog_interval = std::chrono::milliseconds(40);
 
     for (;;) {
         if (control.cancel.load(std::memory_order_acquire)) {
@@ -584,61 +745,38 @@ DownloadResult http_download_file(std::string_view url,
             read_ok       = false;
             break;
         }
-        DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(raw_req, &avail)) {
+        DWORD got = 0;
+        if (!::WinHttpReadData(req.h, buf.data(), static_cast<DWORD>(buf.size()), &got)) {
+            const DWORD err = ::GetLastError();
             if (control.cancel.load(std::memory_order_acquire)) {
                 res.cancelled = true;
             } else {
-                res.error = format_win32_error(::GetLastError());
+                res.error = format_win32_error(err);
             }
             read_ok = false;
             break;
         }
-        if (avail == 0) { break; }
-        while (avail > 0) {
-            if (control.cancel.load(std::memory_order_acquire)) {
-                res.cancelled = true;
-                read_ok       = false;
-                break;
-            }
-            const DWORD to_read = (std::min)(avail, static_cast<DWORD>(buf.size()));
-            DWORD       got     = 0;
-            if (!::WinHttpReadData(raw_req, buf.data(), to_read, &got)) {
-                if (control.cancel.load(std::memory_order_acquire)) {
-                    res.cancelled = true;
-                } else {
-                    res.error = format_win32_error(::GetLastError());
-                }
-                read_ok = false;
-                break;
-            }
-            if (got == 0) {
-                avail = 0;
-                break;
-            }
-            if (std::fwrite(buf.data(), 1, got, fp) != got) {
-                res.error = "Disk write failed";
-                read_ok   = false;
-                break;
-            }
-            written += got;
-            avail -= got;
-            if (on_progress) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last_prog >= k_prog_interval) {
-                    last_prog = now;
-                    on_progress(written, total_bytes);
-                }
+        if (got == 0) { break; }
+        if (std::fwrite(buf.data(), 1, got, fp) != got) {
+            res.error = "Disk write failed";
+            read_ok   = false;
+            break;
+        }
+        written += got;
+        if (on_progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_prog >= k_prog_interval) {
+                last_prog = now;
+                on_progress(written, total_bytes);
             }
         }
-        if (!read_ok) { break; }
     }
     if (read_ok && !res.cancelled && on_progress) {
         on_progress(written, total_bytes);
     }
 
     std::fclose(fp);
-    clear_active();
+    req.close();
 
     if (!read_ok || res.cancelled) {
         ::DeleteFileW(tmp_w.c_str());
@@ -660,6 +798,416 @@ DownloadResult http_download_file(std::string_view url,
     res.ok            = true;
     res.bytes_written = written;
     return res;
+}
+
+struct ResumeMetaHeader {
+    char          magic[8];
+    std::uint64_t total_size;
+    std::uint32_t chunk_size;
+    std::uint32_t num_chunks;
+    std::uint64_t url_hash;
+};
+
+bool load_resume_meta(const std::wstring&        meta_w,
+                      std::uint64_t              total_size,
+                      std::uint32_t              chunk_size,
+                      std::uint32_t              num_chunks,
+                      std::uint64_t              url_hash,
+                      std::vector<std::uint8_t>& bitmap_out)
+{
+    std::ifstream ifs{std::filesystem::path{meta_w}, std::ios::binary};
+    if (!ifs.is_open()) { return false; }
+    ResumeMetaHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) { return false; }
+    if (std::memcmp(hdr.magic, "VRCDL01\0", 8) != 0) { return false; }
+    if (hdr.total_size != total_size || hdr.chunk_size != chunk_size ||
+        hdr.num_chunks != num_chunks || hdr.url_hash != url_hash) {
+        return false;
+    }
+    std::vector<std::uint8_t> bm(num_chunks, 0);
+    if (!ifs.read(reinterpret_cast<char*>(bm.data()), static_cast<std::streamsize>(bm.size()))) {
+        return false;
+    }
+    bitmap_out = std::move(bm);
+    return true;
+}
+
+void save_resume_meta(const std::wstring&              meta_w,
+                      std::uint64_t                    total_size,
+                      std::uint32_t                    chunk_size,
+                      std::uint64_t                    url_hash,
+                      const std::vector<std::uint8_t>& bitmap)
+{
+    ResumeMetaHeader hdr{};
+    std::memcpy(hdr.magic, "VRCDL01\0", 8);
+    hdr.total_size = total_size;
+    hdr.chunk_size = chunk_size;
+    hdr.num_chunks = static_cast<std::uint32_t>(bitmap.size());
+    hdr.url_hash   = url_hash;
+
+    std::ofstream ofs{std::filesystem::path{meta_w}, std::ios::binary | std::ios::trunc};
+    if (!ofs.is_open()) { return; }
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(bitmap.data()), static_cast<std::streamsize>(bitmap.size()));
+    ofs.flush();
+}
+
+DownloadResult download_parallel_resumable(std::string_view orig_url,
+                                           std::string_view final_url,
+                                           std::uint64_t    total_size,
+                                           const std::filesystem::path& dest_p,
+                                           const std::function<void(std::uint64_t done, std::uint64_t total)>& on_progress,
+                                           CancelableDownload& control,
+                                           int timeout_ms)
+{
+    DownloadResult res;
+    res.status_code = 206;
+
+    constexpr std::uint32_t k_chunk_size  = 4u * 1024u * 1024u; // 4 MiB dynamic work-stealing chunks
+    constexpr std::size_t   k_max_workers = 6u;
+
+    const auto          chunks     = compute_download_chunks(total_size, k_chunk_size);
+    const std::uint32_t num_chunks = static_cast<std::uint32_t>(chunks.size());
+    const std::uint64_t url_hash   = fnv1a_64(orig_url);
+
+    const std::wstring tmp_w  = dest_p.wstring() + L".tmp";
+    const std::wstring meta_w = dest_p.wstring() + L".tmp.meta";
+
+    std::vector<std::uint8_t> bitmap(num_chunks, 0);
+    std::error_code           ec;
+    bool                      resumed = false;
+    if (std::filesystem::is_regular_file(tmp_w, ec) &&
+        std::filesystem::file_size(tmp_w, ec) == total_size &&
+        load_resume_meta(meta_w, total_size, k_chunk_size, num_chunks, url_hash, bitmap)) {
+        resumed = true;
+    }
+
+    if (!resumed) {
+        ::DeleteFileW(meta_w.c_str());
+        HANDLE hcreate = ::CreateFileW(tmp_w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hcreate == INVALID_HANDLE_VALUE) {
+            res.error = "Cannot create temp file for writing";
+            return res;
+        }
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(total_size);
+        const bool sized = ::SetFilePointerEx(hcreate, li, nullptr, FILE_BEGIN) && ::SetEndOfFile(hcreate);
+        ::CloseHandle(hcreate);
+        if (!sized) {
+            ::DeleteFileW(tmp_w.c_str());
+            res.error = "Failed to preallocate temp file (check free disk space)";
+            return res;
+        }
+        std::fill(bitmap.begin(), bitmap.end(), std::uint8_t{0});
+        save_resume_meta(meta_w, total_size, k_chunk_size, url_hash, bitmap);
+    }
+
+    std::vector<std::uint32_t> pending;
+    pending.reserve(num_chunks);
+    std::uint64_t initial_done = 0;
+    for (std::uint32_t i = 0; i < num_chunks; ++i) {
+        if (bitmap[i] == 1) {
+            initial_done += (chunks[i].second - chunks[i].first + 1ULL);
+        } else {
+            pending.push_back(i);
+        }
+    }
+
+    if (on_progress && initial_done > 0) {
+        on_progress(initial_done, total_size);
+    }
+
+    if (!pending.empty()) {
+        std::atomic<std::size_t>   next_work{0};
+        std::atomic<std::uint64_t> live_done{initial_done};
+        std::atomic<bool>          fatal_fail{false};
+        std::mutex                 err_mu;
+        std::string                first_err;
+        std::mutex                 meta_mu;
+        std::mutex                 prog_mu;
+        auto                       last_prog = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+        constexpr auto             k_prog_interval = std::chrono::milliseconds(40);
+
+        const std::string orig_url_s{orig_url};
+        const std::string final_url_s{final_url};
+
+        auto report_progress = [&](bool force) {
+            if (!on_progress) { return; }
+            const std::lock_guard lock{prog_mu};
+            const auto now = std::chrono::steady_clock::now();
+            if (force || now - last_prog >= k_prog_interval) {
+                last_prog = now;
+                on_progress((std::min)(live_done.load(std::memory_order_acquire), total_size), total_size);
+            }
+        };
+
+        auto worker_fn = [&] {
+            HANDLE hfile = ::CreateFileW(tmp_w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hfile == INVALID_HANDLE_VALUE) {
+                if (!fatal_fail.exchange(true, std::memory_order_acq_rel)) {
+                    const std::lock_guard lock{err_mu};
+                    first_err = "Failed to open temp file for parallel write";
+                }
+                return;
+            }
+            struct FileCloser {
+                HANDLE h;
+                ~FileCloser() { if (h != INVALID_HANDLE_VALUE) { ::CloseHandle(h); } }
+            } fcloser{hfile};
+
+            // Independent WinHTTP session per worker => independent TCP/TLS socket per worker.
+            HandleGuard session{::WinHttpOpen(L"VRC-RTT-Downloader/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+            if (!session.h) {
+                if (!fatal_fail.exchange(true, std::memory_order_acq_rel)) {
+                    const std::lock_guard lock{err_mu};
+                    first_err = format_win32_error(::GetLastError());
+                }
+                return;
+            }
+            enable_fast_winhttp_options(session.h);
+            ::WinHttpSetTimeouts(session.h, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+            std::wstring cached_host;
+            INTERNET_PORT cached_port = 0;
+            HandleGuard  conn;
+            std::vector<char> buf(256u * 1024u);
+
+            for (;;) {
+                if (control.cancel.load(std::memory_order_acquire) || fatal_fail.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const std::size_t wi = next_work.fetch_add(1, std::memory_order_acq_rel);
+                if (wi >= pending.size()) { break; }
+
+                const std::uint32_t ci           = pending[wi];
+                const std::uint64_t c_start      = chunks[ci].first;
+                const std::uint64_t c_end        = chunks[ci].second;
+                const std::uint64_t expected_len = c_end - c_start + 1ULL;
+
+                bool        chunk_ok = false;
+                std::string last_chunk_err;
+
+                for (int attempt = 0; attempt < 4 && !chunk_ok; ++attempt) {
+                    if (control.cancel.load(std::memory_order_acquire) || fatal_fail.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (attempt > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
+                        conn = HandleGuard{};
+                        cached_host.clear();
+                    }
+
+                    // On retry >= 2, fall back to original URL in case a pre-signed redirect URL expired.
+                    const std::string& use_url = (attempt < 2) ? final_url_s : orig_url_s;
+                    const CrackedUrl   cu      = crack_url(use_url);
+                    if (!cu.valid) {
+                        last_chunk_err = "Invalid URL";
+                        break;
+                    }
+                    if (!conn.h || cached_host != cu.host || cached_port != cu.port) {
+                        conn        = HandleGuard{::WinHttpConnect(session.h, cu.host.c_str(), cu.port, 0)};
+                        cached_host = cu.host;
+                        cached_port = cu.port;
+                    }
+                    if (!conn.h) {
+                        last_chunk_err = format_win32_error(::GetLastError());
+                        continue;
+                    }
+
+                    const DWORD flags = cu.https ? WINHTTP_FLAG_SECURE : 0;
+                    HINTERNET   raw   = ::WinHttpOpenRequest(conn.h, L"GET", cu.path_query.c_str(), nullptr,
+                                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+                    if (!raw) {
+                        last_chunk_err = format_win32_error(::GetLastError());
+                        continue;
+                    }
+                    ScopedActiveRequest req{control, raw};
+                    if (!req.h) { break; }
+
+                    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                    ::WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+                    const std::wstring rng_hdr = std::format(L"Range: bytes={}-{}\r\n", c_start, c_end);
+                    if (!::WinHttpSendRequest(req.h, rng_hdr.c_str(), static_cast<DWORD>(-1),
+                                              WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                        !::WinHttpReceiveResponse(req.h, nullptr)) {
+                        last_chunk_err = format_win32_error(::GetLastError());
+                        continue;
+                    }
+
+                    DWORD sc = 0;
+                    DWORD sz = sizeof(sc);
+                    ::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                          WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX);
+                    if (sc != 206 && !(sc == 200 && c_start == 0 && expected_len == total_size)) {
+                        last_chunk_err = "HTTP " + std::to_string(sc);
+                        continue;
+                    }
+
+                    LARGE_INTEGER seek_pos{};
+                    seek_pos.QuadPart = static_cast<LONGLONG>(c_start);
+                    if (!::SetFilePointerEx(hfile, seek_pos, nullptr, FILE_BEGIN)) {
+                        last_chunk_err = "Disk seek failed";
+                        break;
+                    }
+
+                    std::uint64_t chunk_written = 0;
+                    bool          io_ok         = true;
+                    while (chunk_written < expected_len) {
+                        if (control.cancel.load(std::memory_order_acquire) || fatal_fail.load(std::memory_order_acquire)) {
+                            io_ok = false;
+                            break;
+                        }
+                        const DWORD want = static_cast<DWORD>(
+                            (std::min)(static_cast<std::uint64_t>(buf.size()), expected_len - chunk_written));
+                        DWORD got = 0;
+                        if (!::WinHttpReadData(req.h, buf.data(), want, &got)) {
+                            last_chunk_err = format_win32_error(::GetLastError());
+                            io_ok          = false;
+                            break;
+                        }
+                        if (got == 0) { break; }
+
+                        DWORD wrote = 0;
+                        if (!::WriteFile(hfile, buf.data(), got, &wrote, nullptr) || wrote != got) {
+                            last_chunk_err = "Disk write failed";
+                            io_ok          = false;
+                            break;
+                        }
+                        chunk_written += got;
+                        live_done.fetch_add(got, std::memory_order_relaxed);
+                        report_progress(false);
+                    }
+
+                    if (io_ok && chunk_written == expected_len) {
+                        chunk_ok = true;
+                        {
+                            const std::lock_guard lock{meta_mu};
+                            bitmap[ci] = 1;
+                            save_resume_meta(meta_w, total_size, k_chunk_size, url_hash, bitmap);
+                        }
+                    } else {
+                        if (chunk_written > 0) {
+                            live_done.fetch_sub(chunk_written, std::memory_order_relaxed);
+                        }
+                        if (last_chunk_err.empty()) {
+                            last_chunk_err = "Truncated chunk response";
+                        }
+                    }
+                }
+
+                if (!chunk_ok && !control.cancel.load(std::memory_order_acquire)) {
+                    if (!fatal_fail.exchange(true, std::memory_order_acq_rel)) {
+                        const std::lock_guard lock{err_mu};
+                        first_err = last_chunk_err.empty() ? "Parallel chunk download failed" : last_chunk_err;
+                    }
+                    break;
+                }
+            }
+        };
+
+        const std::size_t n_workers = (std::min)(k_max_workers, pending.size());
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+        for (std::size_t i = 0; i < n_workers; ++i) {
+            workers.emplace_back(worker_fn);
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) { t.join(); }
+        }
+
+        if (control.cancel.load(std::memory_order_acquire)) {
+            res.cancelled = true;
+            ::DeleteFileW(tmp_w.c_str());
+            ::DeleteFileW(meta_w.c_str());
+            return res;
+        }
+        if (fatal_fail.load(std::memory_order_acquire)) {
+            // Preserve `.tmp` + `.tmp.meta` on transient failure so the user can resume cleanly!
+            const std::lock_guard lock{err_mu};
+            res.error = first_err.empty() ? "Download interrupted (click Download again to resume)" : first_err;
+            return res;
+        }
+        report_progress(true);
+    }
+
+    for (std::uint8_t done_bit : bitmap) {
+        if (done_bit != 1) {
+            res.error = "Incomplete download (click Download again to resume)";
+            return res;
+        }
+    }
+
+    ::DeleteFileW(meta_w.c_str());
+    if (!::MoveFileExW(tmp_w.c_str(), dest_p.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        res.error = "Failed to finalize downloaded file";
+        return res;
+    }
+
+    res.ok            = true;
+    res.bytes_written = total_size;
+    return res;
+}
+
+} // namespace
+
+std::uint64_t parse_content_range_total(std::string_view content_range) noexcept
+{
+    const std::size_t slash = content_range.rfind('/');
+    if (slash == std::string_view::npos || slash + 1 >= content_range.size()) { return 0; }
+    const std::string_view tail = text::trim(content_range.substr(slash + 1));
+    if (tail.empty() || tail == "*") { return 0; }
+    std::uint64_t val = 0;
+    for (char c : tail) {
+        if (c < '0' || c > '9') { return 0; }
+        const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) { return 0; }
+        val = val * 10ULL + digit;
+    }
+    return val;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>>
+compute_download_chunks(std::uint64_t total_size, std::uint32_t chunk_size)
+{
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+    if (total_size == 0 || chunk_size == 0) { return out; }
+    std::uint64_t pos = 0;
+    while (pos < total_size) {
+        const std::uint64_t len = (std::min)(static_cast<std::uint64_t>(chunk_size), total_size - pos);
+        out.emplace_back(pos, pos + len - 1ULL);
+        pos += len;
+    }
+    return out;
+}
+
+DownloadResult http_download_file(std::string_view url,
+                                    std::string_view dest_path,
+                                    const std::function<void(std::uint64_t done, std::uint64_t total)>& on_progress,
+                                    CancelableDownload& control,
+                                    int timeout_ms)
+{
+    const std::filesystem::path dest_p{text::widen(dest_path)};
+    if (dest_p.has_parent_path()) {
+        (void)paths::ensure_dir(text::narrow(dest_p.parent_path().wstring()));
+    }
+
+    // Use 6-connection parallel resumable Range downloads for files >= 4 MiB whenever the server supports HTTP 206.
+    constexpr std::uint64_t k_parallel_threshold = 4ULL * 1024ULL * 1024ULL;
+    const RangeProbeResult  probe                = probe_range_download(url, control, timeout_ms);
+    if (probe.cancelled) {
+        DownloadResult res;
+        res.cancelled = true;
+        return res;
+    }
+    if (probe.supported && probe.total_size >= k_parallel_threshold) {
+        return download_parallel_resumable(url, probe.final_url, probe.total_size, dest_p, on_progress, control, timeout_ms);
+    }
+
+    return download_single_stream(url, dest_p, on_progress, control, timeout_ms);
 }
 
 std::string sha256_file_hex(std::string_view path)

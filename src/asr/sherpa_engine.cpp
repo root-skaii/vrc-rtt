@@ -182,7 +182,7 @@ bool acquire_sherpa_tts_api(std::string_view dll_path, SherpaTtsApi& out, std::s
     const std::string     lo_path = core::text::to_lower_ascii(g_sherpa.dll_path);
     if (lo_path.find("-no-tts") != std::string::npos) {
         if (err_out) {
-            *err_out = "Installed Sherpa-ONNX runtime is `-no-tts-lib`. Click Upgrade in Models -> Section 4 to enable local TTS.";
+            *err_out = "Installed Sherpa-ONNX runtime is `-no-tts-lib`. Click Upgrade in Models -> Local Engine Runtimes to enable local TTS.";
         }
         return false;
     }

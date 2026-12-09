@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace vrctt::audio {
@@ -30,6 +31,10 @@ struct SherpaSynthStats {
 [[nodiscard]] SherpaTtsFamily  classify_sherpa_tts_id(std::string_view model_id) noexcept;
 [[nodiscard]] std::string_view normalize_supertonic_lang(std::string_view iso_code) noexcept;
 [[nodiscard]] std::vector<std::string> build_sherpa_tts_voice_labels(SherpaTtsFamily family, int num_speakers);
+// Resolves English OOV words (e.g. "VRChat", "DeepSeek", "OpenAI", "RTX4090") against a model's
+// English lexicon so Sherpa-ONNX v2+ Kokoro/VITS never silently skips them.
+[[nodiscard]] std::string resolve_lexicon_oov_text(std::string_view                        text,
+                                                   const std::unordered_set<std::string>&  known_en_words);
 
 // In-process neural TTS engine powered by dynamically loaded `sherpa-onnx-c-api.dll`.
 class SherpaTtsEngine {
@@ -48,6 +53,7 @@ public:
     void unload_model();
 
     [[nodiscard]] bool            is_loaded() const noexcept { return loaded_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool            is_loading() const noexcept { return loading_.load(std::memory_order_acquire); }
     [[nodiscard]] std::string     loaded_model_id() const;
     [[nodiscard]] std::string     loaded_model_dir() const;
     [[nodiscard]] int             num_speakers() const noexcept { return num_speakers_.load(std::memory_order_acquire); }
@@ -88,7 +94,9 @@ public:
 private:
     mutable std::mutex             load_mu_;
     mutable std::mutex             mu_;
+    mutable std::mutex             meta_mu_;
     std::atomic<bool>              loaded_{false};
+    std::atomic<bool>              loading_{false};
     std::atomic<int>               num_speakers_{0};
     std::atomic<int>               sample_rate_{0};
     std::atomic<SherpaTtsFamily>   family_{SherpaTtsFamily::unknown};
@@ -96,6 +104,7 @@ private:
     std::string                    model_dir_;
     int                            loaded_threads_{4};
     float                          loaded_silence_scale_{0.2f};
+    std::unordered_set<std::string> known_en_words_;
     const void*                    tts_{nullptr};
 };
 

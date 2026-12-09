@@ -105,7 +105,7 @@ std::expected<strata::context, strata::font_error> create_context(const strata::
     body.kerning        = false;
     body.fallback_faces = fallbacks;
 
-    std::array<font_config, 7> extra{};
+    std::array<font_config, 8> extra{};
     extra[0].face           = icon_face; // 1: icons
     extra[0].pixel_height   = 15.0f;
     extra[0].ranges         = icon_ranges;
@@ -145,6 +145,12 @@ std::expected<strata::context, strata::font_error> create_context(const strata::
     extra[6].kerning        = false;
     extra[6].ranges         = base_ranges;
     extra[6].fallback_faces = fallbacks;
+
+    extra[7].face           = text_face; // 8: xlarge (large HUD / VR primary translated text)
+    extra[7].pixel_height   = 19.0f;
+    extra[7].kerning        = false;
+    extra[7].ranges         = base_ranges;
+    extra[7].fallback_faces = fallbacks;
 
     context_config cfg{};
     cfg.font              = body;

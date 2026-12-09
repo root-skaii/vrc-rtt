@@ -304,6 +304,117 @@ std::string build_openai_tts_payload(std::string_view model,
     return root.dump();
 }
 
+namespace {
+
+std::string normalize_gptsovits_lang(std::string_view lang_code)
+{
+    const std::string lo = core::text::to_lower_ascii(core::text::trim(lang_code));
+    if (lo.starts_with("zh") || lo == "yue") { return "zh"; }
+    if (lo.starts_with("ja")) { return "ja"; }
+    if (lo.starts_with("en")) { return "en"; }
+    if (lo.starts_with("ko")) { return "ko"; }
+    return "auto";
+}
+
+std::string infer_gptsovits_prompt_lang(std::string_view prompt_text, std::string_view fallback_lang)
+{
+    bool has_kana   = false;
+    bool has_hangul = false;
+    bool has_cjk    = false;
+    bool has_latin  = false;
+    std::size_t i   = 0;
+    while (i < prompt_text.size()) {
+        const unsigned char c0 = static_cast<unsigned char>(prompt_text[i]);
+        std::uint32_t       cp = 0;
+        if (c0 < 0x80) {
+            cp = c0;
+            ++i;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < prompt_text.size()) {
+            cp = ((c0 & 0x1F) << 6) | (static_cast<unsigned char>(prompt_text[i + 1]) & 0x3F);
+            i += 2;
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < prompt_text.size()) {
+            cp = ((c0 & 0x0F) << 12) |
+                 ((static_cast<unsigned char>(prompt_text[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(prompt_text[i + 2]) & 0x3F);
+            i += 3;
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < prompt_text.size()) {
+            i += 4;
+            continue;
+        } else {
+            ++i;
+            continue;
+        }
+        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)) { has_kana = true; }
+        else if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) { has_hangul = true; }
+        else if (cp >= 0x4E00 && cp <= 0x9FFF) { has_cjk = true; }
+        else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) { has_latin = true; }
+    }
+    if (has_kana)   { return "ja"; }
+    if (has_hangul) { return "ko"; }
+    if (has_cjk)    { return "zh"; }
+    if (has_latin)  { return "en"; }
+    const std::string fb = normalize_gptsovits_lang(fallback_lang);
+    return (fb == "auto") ? std::string{"zh"} : fb;
+}
+
+} // namespace
+
+std::string build_gptsovits_tts_payload(std::string_view text,
+                                        std::string_view text_lang,
+                                        std::string_view ref_audio_path,
+                                        std::string_view prompt_text,
+                                        float            speed)
+{
+    const std::string t_lang = normalize_gptsovits_lang(text_lang);
+    const std::string p_text{core::text::trim(prompt_text)};
+    const std::string p_lang = infer_gptsovits_prompt_lang(p_text, t_lang);
+
+    // Ensure short chat phrases end with terminal punctuation so GPT-SoVITS's T2S decoder
+    // triggers EOS cleanly instead of trailing off into a breathy/dying tail.
+    std::string synth_text{core::text::trim(text)};
+    if (!synth_text.empty()) {
+        const bool has_punct =
+            synth_text.ends_with(".") || synth_text.ends_with("!") || synth_text.ends_with("?") ||
+            synth_text.ends_with("。") || synth_text.ends_with("！") || synth_text.ends_with("？") ||
+            synth_text.ends_with("…") || synth_text.ends_with("~");
+        if (!has_punct) {
+            synth_text += (t_lang == "zh" || t_lang == "ja") ? "。" : ".";
+        }
+    }
+
+    core::Json root = core::Json::object();
+    root.set("text", synth_text);
+    root.set("text_lang", t_lang);
+    root.set("ref_audio_path", std::string{core::text::trim(ref_audio_path)});
+    root.set("prompt_text", p_text);
+    root.set("prompt_lang", p_lang);
+    root.set("top_k", 10);
+    root.set("top_p", 0.95);
+    root.set("temperature", 0.8);
+    root.set("repetition_penalty", 1.35);
+    root.set("text_split_method", "cut5");
+    root.set("fragment_interval", 0.25);
+    root.set("parallel_infer", true);
+    root.set("speed_factor", static_cast<double>(std::clamp(speed, 0.5f, 2.0f)));
+    root.set("media_type", "wav");
+    root.set("streaming_mode", false);
+    return root.dump();
+}
+
+std::string build_fish_speech_tts_payload(std::string_view text, std::string_view reference_id)
+{
+    core::Json root = core::Json::object();
+    root.set("text", std::string{text});
+    const std::string_view ref = core::text::trim(reference_id);
+    if (!ref.empty() && !iequals_ascii(ref, "auto")) {
+        root.set("reference_id", std::string{ref});
+    }
+    root.set("format", "wav");
+    root.set("normalize", true);
+    root.set("streaming", false);
+    return root.dump();
+}
+
 std::string build_voicevox_query_url(std::string_view base_url,
                                      std::string_view text,
                                      std::string_view speaker_id)
@@ -319,6 +430,124 @@ std::string build_voicevox_synth_url(std::string_view base_url, std::string_view
     const std::string base = strip_trailing_slash(base_url.empty() ? "http://127.0.0.1:50021" : base_url);
     const std::string spk  = speaker_id.empty() ? "3" : std::string{speaker_id};
     return std::format("{}/synthesis?speaker={}", base, translate::url_encode_utf8(spk));
+}
+
+std::string build_voicevox_synth_url(std::string_view base_url,
+                                     std::string_view speaker_id,
+                                     bool             enable_interrogative_upspeak)
+{
+    return std::format("{}&enable_interrogative_upspeak={}",
+                       build_voicevox_synth_url(base_url, speaker_id),
+                       enable_interrogative_upspeak ? "true" : "false");
+}
+
+std::string sanitize_voicevox_text(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 8);
+    char prev_punct = 0;
+
+    for (std::size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+
+        // Skip 4-byte UTF-8 emoji/supplementary symbols that break OpenJTalk accent analysis
+        if ((c & 0xF8u) == 0xF0u) {
+            std::size_t step = 1;
+            while (step < 4 && (i + step) < text.size() &&
+                   (static_cast<unsigned char>(text[i + step]) & 0xC0u) == 0x80u) {
+                ++step;
+            }
+            i += step;
+            prev_punct = 0;
+            continue;
+        }
+
+        // Strip markdown asterisks/backticks so OpenJTalk doesn't break words around them
+        if (c == '*' || c == '`') {
+            ++i;
+            continue;
+        }
+
+        // Convert ASCII ellipsis (".." / "...") to natural Japanese pause "…"
+        if (c == '.' && (i + 1) < text.size() && text[i + 1] == '.') {
+            while (i < text.size() && text[i] == '.') { ++i; }
+            out.append("\xE2\x80\xA6"); // U+2026 HORIZONTAL ELLIPSIS
+            prev_punct = 0;
+            continue;
+        }
+
+        // Convert ASCII tilde '~' to full-width wave dash '～' for natural Japanese vowel prolongation
+        if (c == '~') {
+            while (i < text.size() && text[i] == '~') { ++i; }
+            out.append("\xEF\xBD\x9E"); // U+FF5E FULLWIDTH TILDE
+            prev_punct = 0;
+            continue;
+        }
+
+        // Collapse repeated ASCII '!' / '?' runs so prosody stays smooth
+        if (c == '!' || c == '?') {
+            if (prev_punct != static_cast<char>(c)) {
+                out.push_back(static_cast<char>(c));
+                prev_punct = static_cast<char>(c);
+            }
+            ++i;
+            continue;
+        }
+
+        // Collapse repeated full-width '！' (EF BC 81) / '？' (EF BC 9F)
+        if (c == 0xEFu && (i + 2) < text.size() &&
+            static_cast<unsigned char>(text[i + 1]) == 0xBCu &&
+            (static_cast<unsigned char>(text[i + 2]) == 0x81u ||
+             static_cast<unsigned char>(text[i + 2]) == 0x9Fu)) {
+            const char tag = (static_cast<unsigned char>(text[i + 2]) == 0x81u) ? '!' : '?';
+            if (prev_punct != tag) {
+                out.append(text.substr(i, 3));
+                prev_punct = tag;
+            }
+            i += 3;
+            continue;
+        }
+
+        // Copy UTF-8 character verbatim
+        std::size_t step = 1;
+        if ((c & 0xE0u) == 0xC0u)      { step = 2; }
+        else if ((c & 0xF0u) == 0xE0u) { step = 3; }
+        step = std::min(step, text.size() - i);
+        out.append(text.substr(i, step));
+        prev_punct = 0;
+        i += step;
+    }
+
+    const std::string_view trimmed = core::text::trim(out);
+    if (trimmed.empty()) {
+        return std::string{core::text::trim(text)};
+    }
+    return std::string{trimmed};
+}
+
+std::string apply_voicevox_query_tuning(std::string_view query_json, const TtsConfig& cfg)
+{
+    auto parsed = core::Json::parse(query_json);
+    if (!parsed || !parsed->is_object()) {
+        return std::string{query_json};
+    }
+
+    parsed->set("speedScale", static_cast<double>(std::clamp(cfg.speed, 0.5f, 2.0f)));
+    parsed->set("intonationScale", static_cast<double>(std::clamp(cfg.voicevox_intonation, 0.5f, 1.6f)));
+    parsed->set("pitchScale", static_cast<double>(std::clamp(cfg.voicevox_pitch, -0.15f, 0.15f)));
+    if (parsed->find("pauseLengthScale") != nullptr) {
+        parsed->set("pauseLengthScale", static_cast<double>(std::clamp(cfg.voicevox_pause_scale, 0.5f, 2.0f)));
+    }
+    if (parsed->find("tempoDynamicsScale") != nullptr) {
+        parsed->set("tempoDynamicsScale", static_cast<double>(std::clamp(cfg.voicevox_tempo_dynamics, 0.5f, 2.0f)));
+    }
+    if (parsed->find("prePhonemeLength") != nullptr) {
+        parsed->set("prePhonemeLength", 0.05);
+    }
+    if (parsed->find("postPhonemeLength") != nullptr) {
+        parsed->set("postPhonemeLength", 0.08);
+    }
+    return parsed->dump();
 }
 
 std::vector<TtsVoiceInfo> enumerate_windows_tts_voices()
@@ -426,6 +655,54 @@ int parse_speaker_id_or_default(std::string_view voice_str, int default_sid) noe
     return any_dig ? val : default_sid;
 }
 
+std::vector<RemoteTtsVoice> parse_voicevox_speakers_json(std::string_view json_body)
+{
+    std::vector<RemoteTtsVoice> out;
+    auto j = core::Json::parse(json_body);
+    if (!j || j->as_array() == nullptr) { return out; }
+    for (const auto& spk : *j->as_array()) {
+        if (!spk.is_object()) { continue; }
+        const auto* name_v   = spk.find("name");
+        const auto* styles_v = spk.find("styles");
+        if (!name_v || !name_v->is_string() || !styles_v || styles_v->as_array() == nullptr) { continue; }
+        const std::string spk_name{name_v->as_string()};
+        for (const auto& st : *styles_v->as_array()) {
+            if (!st.is_object()) { continue; }
+            const auto* st_name = st.find("name");
+            const auto* st_id   = st.find("id");
+            if (!st_id || !st_id->is_number()) { continue; }
+            const std::string id_str    = std::to_string(st_id->as_int());
+            const std::string style_str = (st_name && st_name->is_string())
+                ? std::string{st_name->as_string()}
+                : std::string{};
+            std::string lbl = style_str.empty() ? spk_name : std::format("{} - {}", spk_name, style_str);
+            out.push_back({id_str, std::move(lbl)});
+        }
+    }
+    return out;
+}
+
+std::vector<RemoteTtsVoice> parse_openai_voices_json(std::string_view json_body)
+{
+    std::vector<RemoteTtsVoice> out;
+    auto j = core::Json::parse(json_body);
+    if (!j) { return out; }
+    const core::JsonArray* arr = j->as_array();
+    if (arr == nullptr && j->is_object()) {
+        if (const auto* v = j->find("voices")) {
+            arr = v->as_array();
+        }
+    }
+    if (arr == nullptr) { return out; }
+    for (const auto& item : *arr) {
+        if (item.is_string() && !item.as_string().empty()) {
+            const std::string s{item.as_string()};
+            out.push_back({s, s});
+        }
+    }
+    return out;
+}
+
 TtsEngine::~TtsEngine()
 {
     stop();
@@ -433,8 +710,11 @@ TtsEngine::~TtsEngine()
 
 void TtsEngine::set_on_update(std::function<void()> cb)
 {
-    const std::lock_guard lock{mu_};
-    on_update_ = std::move(cb);
+    {
+        const std::lock_guard lock{mu_};
+        on_update_ = cb;
+    }
+    sidecar_mgr_.set_on_update(std::move(cb));
 }
 
 void TtsEngine::set_peer_busy_callback(std::function<bool()> cb)
@@ -490,6 +770,11 @@ void TtsEngine::configure(TtsConfig cfg)
     bool wake_preload = false;
     {
         const std::lock_guard lock{mu_};
+        if (cfg_.provider != cfg.provider ||
+            cfg_.voicevox_url != cfg.voicevox_url ||
+            cfg_.base_url != cfg.base_url) {
+            last_error_.clear();
+        }
         cfg_ = std::move(cfg);
         if (cfg_.provider == TtsProvider::sherpa_local &&
             !cfg_.sherpa_dll_path.empty() &&
@@ -549,6 +834,33 @@ void TtsEngine::unload_local_model()
 void TtsEngine::stop_sidecar()
 {
     sidecar_mgr_.stop();
+}
+
+void TtsEngine::stop_sidecar_if_matching(std::string_view expected_health_url)
+{
+    sidecar_mgr_.stop_if_matching(expected_health_url);
+}
+
+bool TtsEngine::ensure_sidecar_running(std::string* err_out)
+{
+    TtsConfig cfg;
+    {
+        const std::lock_guard lock{mu_};
+        cfg = cfg_;
+    }
+    if (!cfg.sidecar_enabled || cfg.sidecar_opts.executable.empty()) {
+        return false;
+    }
+    TtsServerLaunchOptions opts = cfg.sidecar_opts;
+    const int              prov = (cfg.provider == TtsProvider::voicevox) ? 2 : 3;
+    const std::string&     ep   = (prov == 2) ? cfg.voicevox_url : cfg.base_url;
+    if (opts.health_url.empty()) {
+        opts.health_url = build_tts_health_url(ep, prov);
+    }
+    if (!tts_sidecar_matches_endpoint(opts.health_url, ep)) {
+        return false;
+    }
+    return sidecar_mgr_.ensure_running(opts, err_out);
 }
 
 bool TtsEngine::unload_sidecar_if_idle(int idle_minutes)
@@ -663,6 +975,20 @@ void TtsEngine::worker_loop()
 
         std::string err;
         bool        ok = false;
+        synthesizing_.store(true, std::memory_order_release);
+        {
+            std::function<void()> notify_cb;
+            {
+                const std::lock_guard lock{mu_};
+                notify_cb = on_update_;
+            }
+            if (notify_cb) { notify_cb(); }
+        }
+        struct SynthGuard {
+            std::atomic<bool>& flag;
+            ~SynthGuard() { flag.store(false, std::memory_order_release); }
+        } synth_guard{synthesizing_};
+
         switch (cfg.provider) {
         case TtsProvider::windows_natural:
             ok = speak_windows_sapi(cfg, job, err);
@@ -813,14 +1139,19 @@ bool TtsEngine::speak_voicevox(const TtsConfig& cfg, const Job& job, std::string
     if (cfg.sidecar_enabled) {
         TtsServerLaunchOptions opts = cfg.sidecar_opts;
         if (opts.health_url.empty()) { opts.health_url = build_tts_health_url(cfg.voicevox_url, 2); }
-        if (!sidecar_mgr_.ensure_running(opts, &err_out)) {
+        if (tts_sidecar_matches_endpoint(opts.health_url, cfg.voicevox_url) &&
+            !sidecar_mgr_.ensure_running(opts, &err_out)) {
             return false;
         }
     }
 
-    const std::string spk = (cfg.voice.empty() || iequals_ascii(cfg.voice, "auto")) ? "3" : cfg.voice;
-    const std::string qurl = build_voicevox_query_url(cfg.voicevox_url, job.text, spk);
-    const auto qresp = core::http_post_json(qurl, "", {}, 6000);
+    const bool        is_aivis_url = (cfg.voicevox_url.find("10101") != std::string::npos);
+    const std::string spk = (cfg.voice.empty() || iequals_ascii(cfg.voice, "auto"))
+        ? (is_aivis_url ? std::string{"888753760"} : std::string{"3"})
+        : cfg.voice;
+    const std::string clean_text = sanitize_voicevox_text(job.text);
+    const std::string qurl       = build_voicevox_query_url(cfg.voicevox_url, clean_text, spk);
+    const auto        qresp      = core::http_post_json(qurl, "", {}, 15000);
     if (!qresp.ok()) {
         err_out = qresp.error.empty()
             ? std::format("VOICEVOX audio_query HTTP {} (is VOICEVOX running?)", qresp.status_code)
@@ -828,17 +1159,11 @@ bool TtsEngine::speak_voicevox(const TtsConfig& cfg, const Job& job, std::string
         return false;
     }
 
-    // Apply requested playback speed to VOICEVOX audio_query JSON if valid
-    std::string query_json = qresp.body;
-    if (std::abs(cfg.speed - 1.0f) > 0.02f) {
-        if (auto parsed = core::Json::parse(query_json); parsed && parsed->is_object()) {
-            parsed->set("speedScale", static_cast<double>(std::clamp(cfg.speed, 0.5f, 2.0f)));
-            query_json = parsed->dump();
-        }
-    }
+    // Apply expression, speed, pitch, pause, and breath tuning to AudioQuery JSON
+    const std::string query_json = apply_voicevox_query_tuning(qresp.body, cfg);
 
-    const std::string surl  = build_voicevox_synth_url(cfg.voicevox_url, spk);
-    const auto        sresp = core::http_post_json(surl, query_json, {{"Accept", "audio/wav"}}, 12000);
+    const std::string surl  = build_voicevox_synth_url(cfg.voicevox_url, spk, cfg.voicevox_upspeak);
+    const auto        sresp = core::http_post_json(surl, query_json, {{"Accept", "audio/wav"}}, 25000);
     if (!sresp.ok()) {
         err_out = sresp.error.empty()
             ? std::format("VOICEVOX synthesis HTTP {}", sresp.status_code)
@@ -857,23 +1182,60 @@ bool TtsEngine::speak_openai_compat(const TtsConfig& cfg, const Job& job, std::s
     if (cfg.sidecar_enabled) {
         TtsServerLaunchOptions opts = cfg.sidecar_opts;
         if (opts.health_url.empty()) { opts.health_url = build_tts_health_url(cfg.base_url, 3); }
-        if (!sidecar_mgr_.ensure_running(opts, &err_out)) {
+        if (tts_sidecar_matches_endpoint(opts.health_url, cfg.base_url) &&
+            !sidecar_mgr_.ensure_running(opts, &err_out)) {
             return false;
         }
     }
 
-    std::string base = strip_trailing_slash(cfg.base_url.empty() ? "http://127.0.0.1:8880/v1" : cfg.base_url);
-    if (!base.ends_with("/audio/speech")) { base += "/audio/speech"; }
+    std::string       base   = strip_trailing_slash(cfg.base_url.empty() ? "http://127.0.0.1:8880/v1" : cfg.base_url);
+    const std::string mod_lo = core::text::to_lower_ascii(core::text::trim(cfg.model));
+    const std::string url_lo = core::text::to_lower_ascii(base);
 
-    const std::string voice = (cfg.voice.empty() || iequals_ascii(cfg.voice, "auto")) ? "af_heart" : cfg.voice;
-    const std::string body  = build_openai_tts_payload(cfg.model, voice, job.text, cfg.speed);
+    const bool is_fish_speech = (mod_lo == "fish-speech" || url_lo.ends_with("/v1/tts"));
+    const bool is_gptsovits   = !is_fish_speech && (mod_lo == "gpt-sovits" || url_lo.ends_with("/tts"));
+
+    std::string body;
+    if (is_gptsovits) {
+        if (core::text::trim(cfg.ref_audio_path).empty()) {
+            err_out = "GPT-SoVITS requires a Character Reference WAV Path (5-10s voice clip)";
+            return false;
+        }
+        if (!url_lo.ends_with("/tts")) { base += "/tts"; }
+        body = build_gptsovits_tts_payload(job.text, job.lang_code, cfg.ref_audio_path, cfg.ref_text, cfg.speed);
+    } else if (is_fish_speech) {
+        if (!url_lo.ends_with("/v1/tts")) { base += "/v1/tts"; }
+        body = build_fish_speech_tts_payload(job.text, cfg.voice);
+    } else {
+        if (!base.ends_with("/audio/speech")) { base += "/audio/speech"; }
+
+        std::string voice;
+        if (cfg.voice.empty() || iequals_ascii(cfg.voice, "auto")) {
+            if (mod_lo.find("kokoro") != std::string::npos) {
+                if (job.lang_code == "ja") { voice = "jf_alpha"; }
+                else if (job.lang_code == "zh" || job.lang_code == "zh-tw") { voice = "zf_xiaobei"; }
+                else if (job.lang_code == "es") { voice = "ef_dora"; }
+                else if (job.lang_code == "fr") { voice = "ff_siwis"; }
+                else if (job.lang_code == "it") { voice = "if_sara"; }
+                else if (job.lang_code == "pt") { voice = "pf_dora"; }
+                else if (job.lang_code == "hi") { voice = "hf_alpha"; }
+                else { voice = "af_heart"; }
+            } else {
+                voice = "nova";
+            }
+        } else {
+            voice = cfg.voice;
+        }
+        body = build_openai_tts_payload(cfg.model, voice, job.text, cfg.speed);
+    }
 
     std::vector<std::pair<std::string, std::string>> headers{{"Accept", "audio/wav"}};
     if (!cfg.api_key.empty()) {
         headers.emplace_back("Authorization", "Bearer " + cfg.api_key);
     }
 
-    const auto resp = core::http_post_json(base, body, headers, 12000);
+    const int  timeout_ms = (is_gptsovits || is_fish_speech) ? 25000 : 15000;
+    const auto resp       = core::http_post_json(base, body, headers, timeout_ms);
     if (!resp.ok()) {
         err_out = resp.error.empty()
             ? std::format("TTS endpoint HTTP {}", resp.status_code)
@@ -1046,7 +1408,7 @@ void TtsEngine::playback_loop()
 bool TtsEngine::speak_sherpa_local(const TtsConfig& cfg, const Job& job, std::string& err_out)
 {
     if (cfg.sherpa_dll_path.empty()) {
-        err_out = "Sherpa-ONNX Audio Runtime is not installed (download in Models -> Section 5).";
+        err_out = "Sherpa-ONNX Audio Runtime is not installed (download in Models -> Local Engine Runtimes).";
         return false;
     }
     if (cfg.sherpa_model_dir.empty() || cfg.sherpa_model_id.empty()) {

@@ -6,6 +6,7 @@
 #include "platform/screen_bounds.hpp"
 #include "strata/frame.hpp"
 #include "ui/fonts.hpp"
+#include "ui/hud_feed.hpp"
 #include "ui/painter.hpp"
 #include "ui/theme.hpp"
 
@@ -300,63 +301,8 @@ bool HudWindow::step(const pipeline::PipelineSnapshot& snap, const ui::Theme& th
                               strata::window_flags::no_background | strata::window_flags::no_collapse)) {
         ui_->draw().rect_filled({{0.0f, bar_h}, ds}, pal.window);
 
-        std::size_t sig = snap.items.size() * 1315423911u;
-        sig ^= snap.live_mic_partial.size() * 2654435761u;
-        sig ^= snap.live_peer_partial.size() * 97531u;
-        if (!snap.items.empty()) {
-            sig ^= snap.items.back().id * 31u + snap.items.back().translated_text.size() * 17u;
-        }
-        if (sig != hud_last_sig_) {
-            hud_last_sig_ = sig;
-            if (auto_scroll_ || click_through_) { hud_settle_frames_ = 3; }
-        }
-
-        const auto&       my_l     = core::find_language(snap.my_language);
-        const auto&       tg_l     = core::find_language(snap.target_language);
-        const std::size_t max_show = 24;
-        const std::size_t start    = snap.items.size() > max_show ? snap.items.size() - max_show : 0;
-        if (snap.items.empty() && snap.live_peer_partial.empty() && snap.live_mic_partial.empty()) {
-            ui_->text_dim(std::format("Waiting for {} or {} speech...", my_l.name, tg_l.name));
-        } else {
-            const strata::font_id primary_f   = (font_delta_ > 0) ? fonts.large : ((font_delta_ < 0) ? fonts.body : fonts.bold);
-            const strata::font_id secondary_f = (font_delta_ > 0) ? fonts.body : fonts.caption;
-            for (std::size_t i = start; i < snap.items.size(); ++i) {
-                const auto& it   = snap.items[i];
-                const bool  mine = (it.dir == core::UtteranceDirection::outgoing);
-                ui_->push_id(it.id);
-                {
-                    auto f = ui_->with_font(primary_f);
-                    ui_->text_wrapped_colored(mine ? pal.accent_hover : pal.text,
-                                              std::format("{} {}", mine ? "You:" : "VRC:", it.translated_text));
-                }
-                {
-                    auto f = ui_->with_font(secondary_f);
-                    ui_->text_wrapped_colored(pal.text_dim, it.source_text);
-                }
-                if (i + 1 < snap.items.size() || !snap.live_peer_partial.empty() || !snap.live_mic_partial.empty()) {
-                    ui_->separator();
-                }
-                ui_->pop_id();
-            }
-
-            // Live partials appear at the bottom right where the user is looking
-            if (!snap.live_peer_partial.empty()) {
-                auto f = ui_->with_font(fonts.caption);
-                ui_->text_wrapped_colored(pal.peer_accent, std::format("[{}...] {}", tg_l.short_code, snap.live_peer_partial));
-            }
-            if (!snap.live_mic_partial.empty()) {
-                auto f = ui_->with_font(fonts.caption);
-                ui_->text_wrapped_colored(pal.accent_hover, std::format("[{}...] {}", my_l.short_code, snap.live_mic_partial));
-            }
-        }
-
-        if (auto_scroll_ || click_through_) {
-            ui_->set_scroll_y(1.0e9f);
-            if (hud_settle_frames_ > 0) {
-                --hud_settle_frames_;
-                ui_->invalidate();
-            }
-        }
+        (void)ui::draw_hud_feed_body(*ui_, theme, fonts, snap, font_delta_,
+                                     auto_scroll_ || click_through_, hud_last_sig_, hud_settle_frames_);
     }
     ui_->end_window();
     ui_->pop_var(2);

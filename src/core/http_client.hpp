@@ -61,13 +61,19 @@ struct DownloadResult {
                                       int                timeout_ms = 8000);
 
 // Downloads `url` to `dest_path` safely via `<dest_path>.tmp`.
-// Calls `on_progress(downloaded, total_or_0)` frequently; if `*cancel_flag` turns true, aborts immediately and deletes `.tmp`.
-// `active_handle_out` (optional) receives the live HINTERNET pointer under lock so caller can force-abort a blocked socket.
+// Uses 6-connection parallel HTTP Range downloading + HTTP/2 + crash-safe resume (`.tmp.meta`) for large files (>= 4 MiB),
+// falling back seamlessly to fast single-stream HTTP/2 when Range is unsupported or file size is small.
+// Calls `on_progress(downloaded, total_or_0)` frequently; if `request_cancel()` is called, aborts all sockets immediately.
 struct CancelableDownload {
-    std::atomic<bool> cancel{false};
-    void*             active_request{nullptr};
-    void              request_cancel() noexcept;
+    std::atomic<bool>  cancel{false};
+    std::vector<void*> active_requests;
+    void               request_cancel() noexcept;
 };
+
+// Pure testable helpers for Content-Range parsing and chunk planning.
+[[nodiscard]] std::uint64_t parse_content_range_total(std::string_view content_range) noexcept;
+[[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>>
+compute_download_chunks(std::uint64_t total_size, std::uint32_t chunk_size = 4u * 1024u * 1024u);
 
 [[nodiscard]] DownloadResult http_download_file(std::string_view url,
                                                 std::string_view dest_path,

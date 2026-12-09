@@ -50,6 +50,13 @@ struct TtsConfig {
     float            volume{0.85f};                                // 0.0 .. 1.0
     float            speed{1.0f};                                  // 0.6 .. 1.6
 
+    // VOICEVOX / AivisSpeech expression & naturalness tuning
+    float            voicevox_intonation{1.18f};                   // 0.5 .. 1.6
+    float            voicevox_pitch{0.0f};                         // -0.15 .. +0.15
+    float            voicevox_pause_scale{1.10f};                  // 0.5 .. 2.0
+    float            voicevox_tempo_dynamics{1.10f};               // 0.5 .. 2.0 (AivisSpeech only if field exists)
+    bool             voicevox_upspeak{true};                       // enable_interrogative_upspeak on /synthesis
+
     // In-process Sherpa-ONNX local TTS settings
     std::string sherpa_dll_path;
     std::string sherpa_model_dir;
@@ -83,11 +90,24 @@ struct WavPcm {
                                                    std::string_view voice,
                                                    std::string_view text,
                                                    float            speed);
+[[nodiscard]] std::string build_gptsovits_tts_payload(std::string_view text,
+                                                      std::string_view text_lang,
+                                                      std::string_view ref_audio_path,
+                                                      std::string_view prompt_text,
+                                                      float            speed);
+[[nodiscard]] std::string build_fish_speech_tts_payload(std::string_view text,
+                                                        std::string_view reference_id);
 [[nodiscard]] std::string build_voicevox_query_url(std::string_view base_url,
                                                    std::string_view text,
                                                    std::string_view speaker_id);
 [[nodiscard]] std::string build_voicevox_synth_url(std::string_view base_url,
                                                    std::string_view speaker_id);
+[[nodiscard]] std::string build_voicevox_synth_url(std::string_view base_url,
+                                                   std::string_view speaker_id,
+                                                   bool             enable_interrogative_upspeak);
+[[nodiscard]] std::string sanitize_voicevox_text(std::string_view text);
+[[nodiscard]] std::string apply_voicevox_query_tuning(std::string_view query_json,
+                                                      const TtsConfig& cfg);
 
 // Enumerates Windows OneCore / Natural + SAPI5 voices installed on this machine.
 [[nodiscard]] std::vector<TtsVoiceInfo> enumerate_windows_tts_voices();
@@ -109,6 +129,17 @@ struct WavPcm {
 // Parses a leading integer speaker ID from strings like "3" or "3: zf_1 (ZH Female)".
 [[nodiscard]] int parse_speaker_id_or_default(std::string_view voice_str, int default_sid = 0) noexcept;
 
+struct RemoteTtsVoice {
+    std::string id;
+    std::string label;
+};
+
+// Parses VOICEVOX / AivisSpeech GET `/speakers` JSON into `{id, "Speaker - Style"}` entries.
+[[nodiscard]] std::vector<RemoteTtsVoice> parse_voicevox_speakers_json(std::string_view json_body);
+
+// Parses OpenAI / Kokoro-FastAPI GET `/audio/voices` JSON (`{"voices":[...]}` or `[...]`).
+[[nodiscard]] std::vector<RemoteTtsVoice> parse_openai_voices_json(std::string_view json_body);
+
 // Asynchronous queued TTS playback engine with Echo Guard activity reporting.
 class TtsEngine {
 public:
@@ -127,14 +158,22 @@ public:
     void speak(std::string text, std::string lang_code, bool is_outgoing = false);
     void cancel_all();
     void unload_local_model();
+    bool ensure_sidecar_running(std::string* err_out = nullptr);
     void stop_sidecar();
+    void stop_sidecar_if_matching(std::string_view expected_health_url);
     bool unload_sidecar_if_idle(int idle_minutes);
 
     [[nodiscard]] bool                     is_speaking() const noexcept { return speaking_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool                     is_synthesizing() const noexcept { return synthesizing_.load(std::memory_order_acquire); }
     [[nodiscard]] std::int64_t             last_spoken_ms() const noexcept { return last_spoken_ms_.load(std::memory_order_acquire); }
     [[nodiscard]] std::string              last_error() const;
     [[nodiscard]] bool                     is_local_model_loaded() const noexcept { return sherpa_tts_.is_loaded(); }
+    [[nodiscard]] bool                     is_local_model_loading() const noexcept { return sherpa_tts_.is_loading(); }
+    [[nodiscard]] std::string              sherpa_loaded_model_id() const { return sherpa_tts_.loaded_model_id(); }
     [[nodiscard]] bool                     is_sidecar_running() const noexcept { return sidecar_mgr_.is_running(); }
+    [[nodiscard]] bool                     is_sidecar_starting() const noexcept { return sidecar_mgr_.is_starting(); }
+    [[nodiscard]] std::string              active_sidecar_health_url() const { return sidecar_mgr_.active_health_url(); }
+    [[nodiscard]] std::string              sidecar_status_text() const { return sidecar_mgr_.status_text(); }
     [[nodiscard]] std::vector<std::string> sherpa_voice_labels() const { return sherpa_tts_.voice_labels(); }
 
 private:
@@ -190,6 +229,7 @@ private:
     std::atomic<bool>         stop_req_{false};
     std::atomic<bool>         cancel_cur_{false};
     std::atomic<bool>         speaking_{false};
+    std::atomic<bool>         synthesizing_{false};
     std::atomic<std::int64_t> last_spoken_ms_{0};
     std::jthread              thread_;
     std::jthread              play_thread_;

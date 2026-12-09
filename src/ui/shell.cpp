@@ -20,8 +20,9 @@ Shell::Shell(platform::Window&      win,
              core::EnvConfig&       env,
              core::Glossary&        glossary,
              core::ModelManager&    models,
-             pipeline::Coordinator& coord)
-    : win_{win}, hud_{hud}, theme_{theme}, settings_{settings}, env_{env},
+             pipeline::Coordinator& coord,
+             platform::VrOverlay*   vr_overlay)
+    : win_{win}, hud_{hud}, vr_overlay_{vr_overlay}, theme_{theme}, settings_{settings}, env_{env},
       glossary_{glossary}, models_{models}, coord_{coord}
 {
     sync_env_buffers_from_config();
@@ -138,7 +139,6 @@ void Shell::queue_model_download(const core::ModelCatalogEntry& entry)
 void Shell::auto_sync_tts_cable_for_direction()
 {
     if (!tts_enum_loaded_) { refresh_tts_devices(); }
-    if (settings_.tts_setup_mode != 0) { return; }
 
     const std::string cable = audio::detect_virtual_audio_cable(tts_outputs_);
     if (settings_.tts_direction == 1 || settings_.tts_direction == 2) {
@@ -227,6 +227,16 @@ void Shell::toggle_hud()
 {
     settings_.show_hud = !settings_.show_hud;
     hud_.set_visible(settings_.show_hud);
+    (void)settings_.save(core::paths::settings_file());
+}
+
+void Shell::toggle_vr_overlay()
+{
+    settings_.vr_overlay_enabled = !settings_.vr_overlay_enabled;
+    if (vr_overlay_ != nullptr) {
+        vr_overlay_->request_reconnect();
+        vr_overlay_->mark_dirty();
+    }
     (void)settings_.save(core::paths::settings_file());
 }
 
@@ -359,6 +369,7 @@ void Shell::drain_finished_downloads()
         } else if (fd.kind == core::ModelKind::tts_model) {
             if (!pending_auto_tts_activate_) {
                 settings_.tts_sherpa_model_id = fd.id;
+                settings_.tts_voice.clear();
                 if (settings_.tts_provider == 0) {
                     settings_.tts_provider = 4;
                 }
@@ -366,6 +377,77 @@ void Shell::drain_finished_downloads()
                 save_cfg = true;
             }
             reload_tts = true;
+        } else if (fd.kind == core::ModelKind::tts_server && fd.id == "aivisspeech-engine") {
+            const std::string exe = models_.aivisspeech_exe_path();
+            if (!exe.empty()) {
+                auto_sync_tts_cable_for_direction();
+                settings_.tts_provider           = 2;
+                settings_.tts_voicevox_url       = "http://127.0.0.1:10101";
+                settings_.tts_voice              = "888753760";
+                settings_.tts_sidecar_enabled    = true;
+                settings_.tts_sidecar_exe        = exe;
+                settings_.tts_sidecar_args       = (coord_.sysinfo().gpu_vram_mb >= 2048)
+                    ? "--use_gpu --host 127.0.0.1 --port 10101"
+                    : "--host 127.0.0.1 --port 10101";
+                settings_.tts_sidecar_health_url = "http://127.0.0.1:10101/version";
+                settings_.save_current_pair_profile();
+                save_cfg   = true;
+                reload_tts = true;
+            }
+        } else if (fd.kind == core::ModelKind::tts_server && fd.id == "voicevox-engine") {
+            const std::string exe = models_.voicevox_exe_path();
+            if (!exe.empty()) {
+                auto_sync_tts_cable_for_direction();
+                settings_.tts_provider           = 2;
+                settings_.tts_voicevox_url       = "http://127.0.0.1:50021";
+                settings_.tts_voice              = "8"; // Kasukabe Tsumugi - Normal
+                settings_.tts_sidecar_enabled    = true;
+                settings_.tts_sidecar_exe        = exe;
+                settings_.tts_sidecar_args       = (coord_.sysinfo().gpu_vram_mb >= 2048)
+                    ? "--use_gpu --host 127.0.0.1 --port 50021"
+                    : "--host 127.0.0.1 --port 50021";
+                settings_.tts_sidecar_health_url = "http://127.0.0.1:50021/version";
+                settings_.save_current_pair_profile();
+                save_cfg   = true;
+                reload_tts = true;
+            }
+        } else if (fd.kind == core::ModelKind::tts_server && fd.id == "gptsovits-engine") {
+            const std::string exe  = models_.gptsovits_exe_path();
+            const std::string root = models_.gptsovits_root_dir();
+            if (!exe.empty() && !root.empty()) {
+                auto_sync_tts_cable_for_direction();
+                settings_.tts_provider           = 3;
+                settings_.tts_openai_url         = "http://127.0.0.1:9880/tts";
+                settings_.tts_openai_model       = "gpt-sovits";
+                settings_.tts_voice.clear();
+                settings_.tts_sidecar_enabled    = true;
+                settings_.tts_sidecar_exe        = exe;
+                settings_.tts_sidecar_args       = std::format("\"{}\" -a 127.0.0.1 -p 9880",
+                                                               core::paths::join(root, "api_v2.py"));
+                settings_.tts_sidecar_health_url = "http://127.0.0.1:9880/openapi.json";
+                settings_.save_current_pair_profile();
+                save_cfg   = true;
+                reload_tts = true;
+            }
+        } else if (fd.kind == core::ModelKind::tts_server && fd.id == "fish-speech-engine") {
+            const std::string exe = models_.fish_speech_exe_path();
+            if (!exe.empty()) {
+                auto_sync_tts_cable_for_direction();
+                settings_.tts_provider           = 3;
+                settings_.tts_openai_url         = "http://127.0.0.1:8080/v1/tts";
+                settings_.tts_openai_model       = "fish-speech";
+                settings_.tts_voice.clear();
+                settings_.tts_sidecar_enabled    = true;
+                settings_.tts_sidecar_exe        = exe;
+                settings_.tts_sidecar_args       =
+                    "-m tools.api_server --listen 127.0.0.1:8080 "
+                    "--llama-checkpoint-path checkpoints/fish-speech-1.5 "
+                    "--decoder-checkpoint-path checkpoints/fish-speech-1.5/firefly-gan-vq-fsq-8x1024-21hz-generator.pth";
+                settings_.tts_sidecar_health_url = "http://127.0.0.1:8080/v1/health";
+                settings_.save_current_pair_profile();
+                save_cfg   = true;
+                reload_tts = true;
+            }
         } else if (fd.kind == core::ModelKind::local_llm_gguf) {
             settings_.active_local_llm_id = fd.id;
             save_cfg                      = true;
@@ -381,9 +463,7 @@ void Shell::drain_finished_downloads()
         pending_auto_tts_model_id_.clear();
         auto_sync_tts_cable_for_direction();
         settings_.tts_provider = 4;
-        if (settings_.tts_setup_mode == 0) {
-            settings_.tts_sherpa_model_id.clear();
-        }
+        settings_.tts_sherpa_model_id.clear();
         settings_.tts_voice.clear();
         settings_.save_current_pair_profile();
         save_cfg   = true;
@@ -562,6 +642,7 @@ void Shell::frame(context& ui)
         hud_.set_click_through(settings_.hud_click_through);
         (void)settings_.save(core::paths::settings_file());
     }
+    if (ui.key_pressed(key::v, true, true, false)) { toggle_vr_overlay(); }
     if (ui.key_pressed(key::d1, true, false, false)) { tab_ = NavTab::live; }
     if (ui.key_pressed(key::d2, true, false, false)) { tab_ = NavTab::providers; }
     if (ui.key_pressed(key::d3, true, false, false)) { tab_ = NavTab::models; }
@@ -581,8 +662,11 @@ void Shell::frame(context& ui)
     const rect rail_rect{{0.0f, m.title_bar}, {m.rail_width, ds.y}};
     draw_rail(p, rail_rect);
 
-    // 3. Active Page Workspace (each tab owns its exact static/scroll panels so no nested scrollboxes occur)
-    const rect body_rect{{m.rail_width, m.title_bar}, ds};
+    // 3. Global Live Subsystem Status Bar (always visible across all tabs so users never have to guess).
+    // Keep >= 24px because Strata clamps non-docked window pos.y to display.y - 24.
+    constexpr float status_bar_h = 30.0f;
+    const rect      body_rect{{m.rail_width, m.title_bar}, {ds.x, std::max(m.title_bar, ds.y - status_bar_h)}};
+    const rect      status_rect{{m.rail_width, body_rect.max.y}, ds};
     switch (tab_) {
     case NavTab::live:
         draw_live_view(p, snap, body_rect);
@@ -607,6 +691,178 @@ void Shell::frame(context& ui)
     }
     }
 
+    // Draw the slim bottom live status bar
+    if (status_rect.height() >= 18.0f && status_rect.width() >= 160.0f) {
+        PanelScope sbar{ui, "##global_status_bar", status_rect};
+        p.dl().rect_filled(status_rect, pal.title_bar);
+        p.dl().rect_filled({status_rect.min, {status_rect.max.x, status_rect.min.y + 1.0f}}, pal.divider);
+
+        struct StatusChip {
+            const char* id;
+            std::string label;
+            std::string tip;
+            color       dot;
+            NavTab      target_tab;
+            int         target_subtab{-1};
+        };
+
+        std::vector<StatusChip> chips;
+        chips.reserve(6);
+
+        // S2T status
+        {
+            const bool asr_ok = (!settings_.mic_enabled || snap.mic_asr_loaded) &&
+                                (!settings_.peer_enabled || snap.peer_asr_loaded);
+            std::string lbl = snap.whisper_loading ? "S2T: Loading..."
+                            : asr_ok               ? std::format("S2T: {}", snap.asr_backend_label.empty() ? "Ready" : snap.asr_backend_label)
+                                                   : "S2T: Missing";
+            color dc = snap.whisper_loading ? pal.accent_hover : (asr_ok ? pal.success : pal.warning);
+            std::string tip = std::format("Mic S2T: {} ({})\nVRChat S2T: {} ({})\nClick to open Models",
+                                          snap.mic_asr_loaded ? "Ready" : "Not loaded", snap.mic_asr_backend,
+                                          snap.peer_asr_loaded ? "Ready" : "Not loaded", snap.peer_asr_backend);
+            chips.push_back({"##sb_s2t", std::move(lbl), std::move(tip), dc, NavTab::models, -1});
+        }
+
+        // VAD / Denoiser status
+        {
+            std::string lbl = snap.ten_vad_loaded ? "VAD: TEN"
+                            : snap.silero_loaded  ? "VAD: Silero"
+                                                  : "VAD: Missing";
+            if (snap.gtcrn_loaded) { lbl += "+GTCRN"; }
+            color dc = snap.silero_loaded ? pal.success : pal.warning;
+            std::string tip = std::format("Voice Activity Detection: {}\nGTCRN Denoiser: {}\nClick to open Models",
+                                          snap.ten_vad_loaded ? "TEN VAD (16ms)" : (snap.silero_loaded ? "Silero VAD v6" : "Not installed"),
+                                          snap.gtcrn_loaded ? "Active" : "Off");
+            chips.push_back({"##sb_vad", std::move(lbl), std::move(tip), dc, NavTab::models, -1});
+        }
+
+        // Translator status
+        {
+            const std::string prov_name{core::provider_short_name(settings_.primary_provider)};
+            const bool is_local = (settings_.primary_provider == core::TranslatorProvider::local_llm);
+            std::string lbl = is_local
+                ? (snap.local_llm_running ? "MT: Local Running" : "MT: Local Standby")
+                : std::format("MT: {}", prov_name);
+            color dc = is_local ? (snap.local_llm_running ? pal.success : pal.accent) : pal.success;
+            std::string tip = is_local
+                ? std::format("Local Translator ({}): {}\nClick to open Providers",
+                              settings_.active_local_llm_id,
+                              snap.local_llm_running ? "llama-server running" : "Standby (auto-launches on first translation)")
+                : std::format("Active Translator: {}\nClick to configure or test in Providers", prov_name);
+            chips.push_back({"##sb_mt", std::move(lbl), std::move(tip), dc, NavTab::providers, -1});
+        }
+
+        // TTS status
+        {
+            std::string lbl;
+            color       dc = pal.text_dim;
+            if (settings_.tts_provider == 0) {
+                lbl = "TTS: Off";
+            } else if (snap.tts_sidecar_starting) {
+                lbl = std::format("TTS: {}", snap.tts_sidecar_status.empty() ? "Starting..." : snap.tts_sidecar_status);
+                dc  = pal.accent_hover;
+            } else if (snap.tts_local_loading) {
+                lbl = "TTS: Loading Model...";
+                dc  = pal.accent_hover;
+            } else if (snap.tts_speaking) {
+                lbl = "TTS: Speaking";
+                dc  = pal.success;
+            } else if (snap.tts_synthesizing) {
+                lbl = "TTS: Synthesizing...";
+                dc  = pal.accent_hover;
+            } else if (snap.tts_passthrough_active) {
+                lbl = "TTS: Paused";
+                dc  = pal.warning;
+            } else if (!snap.tts_error.empty()) {
+                lbl = "TTS: Error";
+                dc  = pal.warning;
+            } else if (snap.tts_sidecar_running || snap.tts_local_loaded || settings_.tts_provider == 1) {
+                lbl = std::format("TTS: {}", snap.tts_backend_label);
+                dc  = pal.success;
+            } else {
+                lbl = std::format("TTS: {} (Standby)", snap.tts_backend_label);
+                dc  = pal.text_dim;
+            }
+            std::string tip = std::format("TTS Status: {}\nSidecar: {}\nClick to open TTS Settings",
+                                          snap.tts_status_text,
+                                          snap.tts_sidecar_status.empty() ? "Standby" : snap.tts_sidecar_status);
+            chips.push_back({"##sb_tts", std::move(lbl), std::move(tip), dc, NavTab::settings, 0});
+        }
+
+        // OSC / VRChat status
+        {
+            std::string lbl = snap.vrchat_running
+                ? std::format("VRChat · OSC :{}", snap.osc_active_send_port)
+                : std::format("OSC :{}", snap.osc_active_send_port);
+            color dc = snap.vrchat_running ? pal.success : pal.text_dim;
+            std::string tip = std::format("VRChat: {}\nOSC Send: :{} · Recv: :{}\n{}\nClick to open Settings",
+                                          snap.vrchat_running ? (snap.vrchat_muted ? "Running (Muted)" : "Running") : "Not detected",
+                                          snap.osc_active_send_port, snap.osc_active_recv_port,
+                                          snap.osc_query_summary);
+            chips.push_back({"##sb_osc", std::move(lbl), std::move(tip), dc, NavTab::settings, 1});
+        }
+
+        // Active downloads
+        if (snap.active_downloads > 0) {
+            chips.push_back({
+                "##sb_dl",
+                snap.active_downloads == 1 ? "DL: 1 active..." : std::format("DL: {} active...", snap.active_downloads),
+                "Background model/server downloads in progress. Click to open Models.",
+                pal.accent_hover,
+                NavTab::models,
+                -1,
+            });
+        }
+
+        // Pre-measure visible chips so the whole row is horizontally and vertically centered in the bar
+        constexpr float         chip_gap = 8.0f;
+        const float             avail_w  = std::max(0.0f, status_rect.width() - 16.0f);
+        std::vector<float>      chip_ws;
+        chip_ws.reserve(chips.size());
+        float total_w = 0.0f;
+        for (std::size_t i = 0; i < chips.size(); ++i) {
+            const float gap_before = chip_ws.empty() ? 0.0f : chip_gap;
+            const float tw         = std::ceil(p.measure(fonts_.caption, chips[i].label).x);
+            const float cw         = std::min(tw + 24.0f, std::max(0.0f, avail_w - total_w - gap_before));
+            if (cw < 48.0f) { break; }
+            chip_ws.push_back(cw);
+            total_w += gap_before + cw;
+        }
+
+        const float hit_h  = std::max(16.0f, status_rect.height() - 1.0f);
+        const float pill_h = std::min(20.0f, hit_h - 4.0f);
+        const float pill_y = std::round(status_rect.min.y + 1.0f + (status_rect.height() - 1.0f - pill_h) * 0.5f);
+        float       cur_x  = std::floor(std::max(8.0f, (status_rect.width() - total_w) * 0.5f));
+
+        ui.spacing(0.0f);
+        for (std::size_t i = 0; i < chip_ws.size(); ++i) {
+            const auto& c  = chips[i];
+            const float cw = chip_ws[i];
+
+            if (i > 0) {
+                const float sep_x = std::round(status_rect.min.x + cur_x - chip_gap * 0.5f);
+                const float sep_y = std::round(pill_y + (pill_h - 10.0f) * 0.5f);
+                p.dl().rect_filled({{sep_x, sep_y}, {sep_x + 1.0f, sep_y + 10.0f}}, pal.divider);
+            }
+
+            ui.same_line(cur_x);
+            const item_result ir   = ui.custom_item(c.id, {cw, hit_h});
+            const rect        pill = rect::from_size({ir.bounds.min.x, pill_y}, {cw, pill_h});
+            if (ir.hovered) {
+                p.dl().rect_filled(pill, pal.hover, tokens::radius_sm);
+                ui.tooltip(c.tip);
+            }
+            p.dl().circle_filled({pill.min.x + 10.0f, pill.center().y}, 3.0f, c.dot);
+            p.text_left({{pill.min.x + 17.0f, pill.min.y}, {pill.max.x - 7.0f, pill.max.y}},
+                        c.label, ir.hovered ? pal.text : pal.text_dim, fonts_.caption);
+            if (ir.pressed) {
+                tab_ = c.target_tab;
+                if (c.target_subtab >= 0) { settings_subtab_ = c.target_subtab; }
+            }
+            cur_x += cw + chip_gap;
+        }
+    }
+
     // Confirm delete model modal (so accidental clicks never wipe a multi-hundred MB model)
     if (!pending_delete_id_.empty()) {
         const auto* entry = models_.find(pending_delete_id_);
@@ -618,6 +874,20 @@ void Shell::frame(context& ui)
             std::string       err;
             const std::string deleted_id = pending_delete_id_;
             if (coord_.delete_model_safely(deleted_id, &err)) {
+                const bool affects_tts =
+                    (entry && (entry->kind == core::ModelKind::tts_model || entry->kind == core::ModelKind::tts_server)) ||
+                    (deleted_id == settings_.tts_sherpa_model_id) ||
+                    (deleted_id == "sherpa-runtime");
+                if ((deleted_id == "aivisspeech-engine" ||
+                     deleted_id == "voicevox-engine" ||
+                     deleted_id == "gptsovits-engine" ||
+                     deleted_id == "fish-speech-engine") &&
+                    core::text::to_lower_ascii(settings_.tts_sidecar_exe).find(deleted_id) != std::string::npos) {
+                    settings_.tts_sidecar_exe.clear();
+                    settings_.tts_sidecar_args.clear();
+                    settings_.tts_sidecar_health_url.clear();
+                    settings_.tts_sidecar_enabled = false;
+                }
                 settings_.scrub_deleted_asr_model(deleted_id);
                 settings_.scrub_deleted_tts_model(deleted_id);
                 const bool affects_asr =
@@ -626,9 +896,6 @@ void Shell::frame(context& ui)
                     (deleted_id.starts_with("llama-runtime") &&
                      (settings_.active_whisper_id.starts_with("qwen3-asr-") ||
                       settings_.effective_peer_asr_id().starts_with("qwen3-asr-")));
-                const bool affects_tts =
-                    (deleted_id == settings_.tts_sherpa_model_id) ||
-                    (deleted_id == "sherpa-runtime");
                 if (affects_asr) {
                     reconcile_asr_for_languages();
                 } else {

@@ -11,10 +11,85 @@
 #include <windows.h>
 
 #include <filesystem>
+#include <format>
+#include <thread>
 
 namespace vrctt::core {
 
 namespace {
+
+bool is_nvidia_blackwell_gpu(std::string_view gpu_name) noexcept
+{
+    const std::string lo = text::to_lower_ascii(gpu_name);
+    if (lo.find("nvidia") == std::string::npos && lo.find("rtx") == std::string::npos) { return false; }
+    return lo.find("rtx 50") != std::string::npos ||
+           lo.find("5090") != std::string::npos ||
+           lo.find("5080") != std::string::npos ||
+           lo.find("5070") != std::string::npos ||
+           lo.find("5060") != std::string::npos ||
+           lo.find("5050") != std::string::npos;
+}
+
+bool is_nvidia_gpu_name(std::string_view gpu_name) noexcept
+{
+    const std::string lo = text::to_lower_ascii(gpu_name);
+    return lo.find("nvidia") != std::string::npos ||
+           lo.find("geforce") != std::string::npos ||
+           lo.find("rtx") != std::string::npos ||
+           lo.find("gtx") != std::string::npos;
+}
+
+bool run_cancelable_setup_command(const std::filesystem::path& exe_path,
+                                  std::wstring_view            args,
+                                  const std::filesystem::path& work_dir,
+                                  CancelableDownload&          ctrl,
+                                  std::string&                 err_out)
+{
+    if (ctrl.cancel.load(std::memory_order_acquire)) {
+        err_out = "Setup cancelled";
+        return false;
+    }
+    std::wstring cmd = std::format(L"\"{}\"", exe_path.wstring());
+    if (!args.empty()) {
+        cmd.push_back(L' ');
+        cmd.append(args);
+    }
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                          CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                          nullptr, work_dir.empty() ? nullptr : work_dir.c_str(), &si, &pi)) {
+        err_out = "Failed to run setup tool (" + std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+
+    for (;;) {
+        const DWORD w = ::WaitForSingleObject(pi.hProcess, 250);
+        if (w == WAIT_OBJECT_0) { break; }
+        if (ctrl.cancel.load(std::memory_order_acquire)) {
+            ::TerminateProcess(pi.hProcess, 1);
+            ::WaitForSingleObject(pi.hProcess, 2000);
+            ::CloseHandle(pi.hThread);
+            ::CloseHandle(pi.hProcess);
+            err_out = "Setup cancelled";
+            return false;
+        }
+    }
+
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    if (exit_code != 0) {
+        err_out = "Setup command exited with code " + std::to_string(exit_code);
+        return false;
+    }
+    return true;
+}
 
 std::string resolve_github_asset_url(std::string_view repo_releases_api,
                                      std::string_view prefix_opt,
@@ -106,7 +181,8 @@ std::string resolve_special_url(std::string_view token)
 
 bool is_archive_file(std::string_view fn) noexcept
 {
-    return fn.ends_with(".tar.bz2") || fn.ends_with(".tar.gz") || fn.ends_with(".zip");
+    return fn.ends_with(".tar.bz2") || fn.ends_with(".tar.gz") || fn.ends_with(".zip") ||
+           fn.ends_with(".7z") || fn.ends_with(".7z.001");
 }
 
 } // namespace
@@ -520,6 +596,59 @@ ModelManager::ModelManager()
             false, false, false,
         },
         {
+            "aivisspeech-engine",
+            "AivisSpeech Engine 1.3.1 (Natural JA · ONNX GPU/CPU)",
+            "BEST JA TTS (~222 MB)",
+            "Style-Bert-VITS2 ONNX Japanese neural TTS (44.1 kHz on :10101); supports 100s of cute anime voices from AivisHub via managed GPU sidecar.",
+            ModelKind::tts_server,
+            "AivisSpeech-Engine-Windows-x64-1.3.1.7z.001",
+            "https://github.com/Aivis-Project/AivisSpeech-Engine/releases/download/1.3.1/AivisSpeech-Engine-Windows-x64-1.3.1.7z.001",
+            {}, {},
+            232904630ULL,
+            false, false, false,
+            "ja",
+        },
+        {
+            "voicevox-engine",
+            "VOICEVOX Engine 0.26.2 (30+ Cute Anime JA · ONNX DirectML)",
+            "ANIME JA ONNX (~1.8 GB)",
+            "Official ONNX DirectML Japanese anime character voice server (:50021) with Zundamon, Kasukabe Tsumugi, Shikoku Metan, Amehare Hau & 100+ styles.",
+            ModelKind::tts_server,
+            "voicevox_engine-windows-directml-0.26.2.7z.001",
+            "https://github.com/VOICEVOX/voicevox_engine/releases/download/0.26.2/voicevox_engine-windows-directml-0.26.2.7z.001",
+            {}, {},
+            1903367709ULL,
+            false, false, false,
+            "ja",
+        },
+        {
+            "gptsovits-engine",
+            "GPT-SoVITS v2Pro (Anime ZH/JA/EN · GPU)",
+            "ANIME CLONE (~7.6 GB)",
+            "Portable Windows GPT-SoVITS v2Pro package (embedded Python + CUDA + api_v2.py on :9880); best for Chinese/Japanese anime character voices.",
+            ModelKind::tts_server,
+            "GPT-SoVITS-v2pro-20250604.7z",
+            "https://huggingface.co/lj1995/GPT-SoVITS-windows-package/resolve/main/GPT-SoVITS-v2pro-20250604.7z",
+            {}, {},
+            8185086602ULL,
+            false, false, false,
+            "zh,ja,en,ko",
+        },
+        {
+            "fish-speech-engine",
+            "Fish Speech 1.5 (Multilingual Voice Clone · GPU)",
+            "ZERO-SHOT CLONE (~1.5 GB+)",
+            "Auto-sets up isolated Python 3.12 + PyTorch + Fish Speech 1.5 weights (:8080/v1/tts) via standalone uv; zero manual Python setup required.",
+            ModelKind::tts_server,
+            "uv-x86_64-pc-windows-msvc.zip",
+            "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-pc-windows-msvc.zip",
+            "fish-speech-v1.5.1.zip",
+            "https://github.com/fishaudio/fish-speech/archive/refs/tags/v1.5.1.zip",
+            22000000ULL,
+            false, false, false,
+            "zh,ja,en,ko,fr,de,ar,es",
+        },
+        {
             "plamo-3-translate-0.8b-q4",
             "PLaMo 3 Translate 0.8B (Q4_K_M)",
             "ULTRA-FAST JA (~547 MB)",
@@ -754,17 +883,17 @@ ModelManager::ModelManager()
             "zh,en",
         },
         {
-            "tts-vits-zh-bronya",
-            "VITS Bronya Anime Chinese",
-            "ANIME ZH (~115 MB)",
-            "Expressive character-style Mandarin Chinese voice with built-in lexicon & text normalization.",
+            "tts-melo-zh-en",
+            "MeloTTS Chinese + English (44.1 kHz Female)",
+            "BRIGHT ZH+EN (~159 MB)",
+            "MyShell MeloTTS 44.1 kHz bright youthful Mandarin + English female voice with built-in lexicon & FST normalizers (0 VRAM).",
             ModelKind::tts_model,
-            "vits-zh-hf-bronya.tar.bz2",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-zh-hf-bronya.tar.bz2",
+            "vits-melo-tts-zh_en.tar.bz2",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2",
             {}, {},
-            120595102ULL,
+            167006755ULL,
             false, false, false,
-            "zh",
+            "zh,en",
         },
     };
     refresh_install_cache();
@@ -791,6 +920,9 @@ std::string ModelManager::path_for(const ModelCatalogEntry& e) const
     if (e.kind == ModelKind::sherpa_runtime) {
         return sherpa_dll_path();
     }
+    if (e.kind == ModelKind::tts_server) {
+        return paths::join(paths::models_dir(), e.id);
+    }
     if ((e.kind == ModelKind::whisper_asr || e.kind == ModelKind::tts_model) && is_archive_file(e.filename)) {
         return paths::join(paths::models_dir(), e.id);
     }
@@ -816,7 +948,7 @@ std::string ModelManager::llama_server_exe_path() const
     return paths::join(paths::llama_runtime_dir(), "llama-server.exe");
 }
 
-std::string ModelManager::sherpa_dll_path() const
+std::string ModelManager::probe_sherpa_dll_uncached() const
 {
     std::error_code ec;
     const auto      root = std::filesystem::path{text::widen(paths::sherpa_runtime_dir())};
@@ -831,6 +963,104 @@ std::string ModelManager::sherpa_dll_path() const
     return {};
 }
 
+std::string ModelManager::probe_aivisspeech_exe_uncached() const
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::path{text::widen(paths::join(paths::models_dir(), "aivisspeech-engine"))};
+    if (!std::filesystem::is_directory(root, ec)) { return {}; }
+    const std::filesystem::path direct_paths[] = {
+        root / L"Windows-x64" / L"run.exe",
+        root / L"run.exe",
+    };
+    for (const auto& p : direct_paths) {
+        if (std::filesystem::is_regular_file(p, ec)) {
+            return text::narrow(p.wstring());
+        }
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec)) { continue; }
+        const std::string fn = text::to_lower_ascii(text::narrow(entry.path().filename().wstring()));
+        if (fn == "run.exe") {
+            return text::narrow(entry.path().wstring());
+        }
+    }
+    return {};
+}
+
+std::string ModelManager::probe_voicevox_exe_uncached() const
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::path{text::widen(paths::join(paths::models_dir(), "voicevox-engine"))};
+    if (!std::filesystem::is_directory(root, ec)) { return {}; }
+    const std::filesystem::path direct_paths[] = {
+        root / L"windows-directml" / L"run.exe",
+        root / L"vv-engine" / L"run.exe",
+        root / L"run.exe",
+    };
+    for (const auto& p : direct_paths) {
+        if (std::filesystem::is_regular_file(p, ec)) {
+            return text::narrow(p.wstring());
+        }
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec)) { continue; }
+        const std::string fn = text::to_lower_ascii(text::narrow(entry.path().filename().wstring()));
+        if (fn == "run.exe") {
+            return text::narrow(entry.path().wstring());
+        }
+    }
+    return {};
+}
+
+std::pair<std::string, std::string> ModelManager::probe_gptsovits_uncached() const
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::path{text::widen(paths::join(paths::models_dir(), "gptsovits-engine"))};
+    if (!std::filesystem::is_directory(root, ec)) { return {}; }
+
+    auto check_dir = [&](const std::filesystem::path& dir) -> std::pair<std::string, std::string> {
+        const auto py  = dir / L"runtime" / L"python.exe";
+        const auto api = dir / L"api_v2.py";
+        if (std::filesystem::is_regular_file(py, ec) && std::filesystem::is_regular_file(api, ec)) {
+            return {text::narrow(py.wstring()), text::narrow(dir.wstring())};
+        }
+        return {};
+    };
+
+    if (auto hit = check_dir(root); !hit.first.empty()) { return hit; }
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (!entry.is_directory(ec)) { continue; }
+        if (auto hit = check_dir(entry.path()); !hit.first.empty()) { return hit; }
+    }
+    return {};
+}
+
+std::pair<std::string, std::string> ModelManager::probe_fish_speech_uncached() const
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::path{text::widen(paths::join(paths::models_dir(), "fish-speech-engine"))};
+    if (!std::filesystem::is_directory(root, ec)) { return {}; }
+
+    auto check_dir = [&](const std::filesystem::path& dir) -> std::pair<std::string, std::string> {
+        const auto py   = dir / L".venv" / L"Scripts" / L"python.exe";
+        const auto ckpt = dir / L"checkpoints" / L"fish-speech-1.5" / L"model.pth";
+        const auto api  = dir / L"tools" / L"api_server.py";
+        if (std::filesystem::is_regular_file(py, ec) &&
+            std::filesystem::is_regular_file(ckpt, ec) &&
+            std::filesystem::is_regular_file(api, ec)) {
+            return {text::narrow(py.wstring()), text::narrow(dir.wstring())};
+        }
+        return {};
+    };
+
+    if (auto hit = check_dir(root); !hit.first.empty()) { return hit; }
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (!entry.is_directory(ec)) { continue; }
+        if (auto hit = check_dir(entry.path()); !hit.first.empty()) { return hit; }
+    }
+    return {};
+}
+
 bool ModelManager::is_tts_enabled_sherpa_path(std::string_view dll_path) noexcept
 {
     if (dll_path.empty()) { return false; }
@@ -839,9 +1069,8 @@ bool ModelManager::is_tts_enabled_sherpa_path(std::string_view dll_path) noexcep
     return lo.find("-no-tts") == std::string::npos;
 }
 
-bool ModelManager::sherpa_runtime_has_tts() const
+bool ModelManager::probe_sherpa_has_tts_uncached(std::string_view dll) const
 {
-    const std::string dll = sherpa_dll_path();
     if (dll.empty()) { return false; }
     if (!is_tts_enabled_sherpa_path(dll)) { return false; }
 
@@ -861,18 +1090,82 @@ bool ModelManager::sherpa_runtime_has_tts() const
     return true;
 }
 
+std::string ModelManager::sherpa_dll_path() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_sherpa_dll_path_;
+}
+
+std::string ModelManager::aivisspeech_exe_path() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_aivis_exe_path_;
+}
+
+std::string ModelManager::voicevox_exe_path() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_voicevox_exe_path_;
+}
+
+std::string ModelManager::gptsovits_exe_path() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_gptsovits_exe_path_;
+}
+
+std::string ModelManager::gptsovits_root_dir() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_gptsovits_root_dir_;
+}
+
+std::string ModelManager::fish_speech_exe_path() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_fish_exe_path_;
+}
+
+std::string ModelManager::fish_speech_root_dir() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_fish_root_dir_;
+}
+
+bool ModelManager::sherpa_runtime_has_tts() const
+{
+    const std::lock_guard lock{mu_};
+    return cached_sherpa_has_tts_;
+}
+
 ModelManager::CachedInstallInfo ModelManager::probe_install_uncached(const ModelCatalogEntry& e) const
 {
     CachedInstallInfo info{};
     std::error_code   ec;
     if (e.kind == ModelKind::sherpa_runtime) {
-        const std::string dll = sherpa_dll_path();
+        const std::string dll = probe_sherpa_dll_uncached();
         if (dll.empty()) { return info; }
         info.installed = true;
         const auto dir = std::filesystem::path{text::widen(paths::sherpa_runtime_dir())};
         for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
             if (entry.is_regular_file(ec)) { info.size_bytes += entry.file_size(ec); }
         }
+        return info;
+    }
+    if (e.kind == ModelKind::tts_server) {
+        std::string exe;
+        if (e.id == "aivisspeech-engine") {
+            exe = probe_aivisspeech_exe_uncached();
+        } else if (e.id == "voicevox-engine") {
+            exe = probe_voicevox_exe_uncached();
+        } else if (e.id == "gptsovits-engine") {
+            exe = probe_gptsovits_uncached().first;
+        } else if (e.id == "fish-speech-engine") {
+            exe = probe_fish_speech_uncached().first;
+        }
+        if (exe.empty()) { return info; }
+        info.installed  = true;
+        info.size_bytes = e.expected_bytes;
         return info;
     }
     if ((e.kind == ModelKind::whisper_asr || e.kind == ModelKind::tts_model) && is_archive_file(e.filename)) {
@@ -932,13 +1225,28 @@ ModelManager::CachedInstallInfo ModelManager::probe_install_uncached(const Model
 
 void ModelManager::refresh_install_cache() const
 {
+    std::string sherpa_dll = probe_sherpa_dll_uncached();
+    const bool  sherpa_tts = probe_sherpa_has_tts_uncached(sherpa_dll);
+    std::string aivis_exe  = probe_aivisspeech_exe_uncached();
+    std::string vv_exe     = probe_voicevox_exe_uncached();
+    auto        gsv        = probe_gptsovits_uncached();
+    auto        fish       = probe_fish_speech_uncached();
+
     std::unordered_map<std::string, CachedInstallInfo> fresh;
     fresh.reserve(catalog_.size());
     for (const auto& e : catalog_) {
         fresh.emplace(e.id, probe_install_uncached(e));
     }
     const std::lock_guard lock{mu_};
-    install_cache_ = std::move(fresh);
+    cached_sherpa_dll_path_    = std::move(sherpa_dll);
+    cached_sherpa_has_tts_     = sherpa_tts;
+    cached_aivis_exe_path_     = std::move(aivis_exe);
+    cached_voicevox_exe_path_  = std::move(vv_exe);
+    cached_gptsovits_exe_path_ = std::move(gsv.first);
+    cached_gptsovits_root_dir_ = std::move(gsv.second);
+    cached_fish_exe_path_     = std::move(fish.first);
+    cached_fish_root_dir_     = std::move(fish.second);
+    install_cache_            = std::move(fresh);
 }
 
 bool ModelManager::is_installed(std::string_view id) const
@@ -1159,6 +1467,13 @@ bool ModelManager::start_download(std::string_view id,
 
         std::string resolved_url   = resolve_special_url(copy.url);
         std::string resolved_extra = copy.extra_url.empty() ? std::string{} : resolve_special_url(copy.extra_url);
+        if (copy.id == "gptsovits-engine") {
+            const auto sys = probe_system_info();
+            if (is_nvidia_blackwell_gpu(sys.gpu_name)) {
+                resolved_url = "https://huggingface.co/lj1995/GPT-SoVITS-windows-package/resolve/main/GPT-SoVITS-v2pro-20250604-nvidia50.7z";
+                log::info("MODELS", "Detected NVIDIA RTX 50-series GPU ({}); selecting Blackwell GPT-SoVITS package", sys.gpu_name);
+            }
+        }
 
         if (resolved_url.empty() || (!copy.extra_url.empty() && resolved_extra.empty())) {
             {
@@ -1174,6 +1489,7 @@ bool ModelManager::start_download(std::string_view id,
 
         const bool is_archive_model = (copy.kind == ModelKind::llama_runtime ||
                                        copy.kind == ModelKind::sherpa_runtime ||
+                                       copy.kind == ModelKind::tts_server ||
                                        ((copy.kind == ModelKind::whisper_asr || copy.kind == ModelKind::tts_model) &&
                                         is_archive_file(copy.filename)));
         const std::string dest_path = is_archive_model
@@ -1264,6 +1580,93 @@ bool ModelManager::start_download(std::string_view id,
             }
             std::filesystem::remove(text::widen(dest_path), ec);
             if (!extra_dest.empty()) { std::filesystem::remove(text::widen(extra_dest), ec); }
+
+            if (extracted && copy.id == "gptsovits-engine") {
+                (void)paths::ensure_dir(paths::join(paths::models_dir(), "voices"));
+            }
+
+            if (extracted && copy.id == "fish-speech-engine") {
+                const auto ext_root = std::filesystem::path{text::widen(extract_dir)};
+                std::filesystem::path uv_exe;
+                std::filesystem::path fs_root;
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(ext_root, ec)) {
+                    if (!entry.is_regular_file(ec)) { continue; }
+                    const std::string fn = text::to_lower_ascii(text::narrow(entry.path().filename().wstring()));
+                    if (uv_exe.empty() && fn == "uv.exe") {
+                        uv_exe = entry.path();
+                    } else if (fs_root.empty() && fn == "api_server.py") {
+                        const auto p1 = entry.path().parent_path();
+                        if (text::to_lower_ascii(text::narrow(p1.filename().wstring())) == "tools") {
+                            fs_root = p1.parent_path();
+                        }
+                    }
+                }
+
+                if (uv_exe.empty() || fs_root.empty()) {
+                    extracted   = false;
+                    extract_err = "Fish Speech archive missing uv.exe or tools/api_server.py";
+                } else {
+                    auto set_stage = [&](std::string msg) {
+                        {
+                            const std::lock_guard lock{mu_};
+                            task->snap.status_detail = std::move(msg);
+                        }
+                        if (on_wake) { on_wake(); }
+                    };
+
+                    const auto sys         = probe_system_info();
+                    const bool has_nv      = is_nvidia_gpu_name(sys.gpu_name);
+                    const bool is_rtx50    = is_nvidia_blackwell_gpu(sys.gpu_name);
+                    const wchar_t* torch_i = is_rtx50 ? L"https://download.pytorch.org/whl/cu128"
+                                           : has_nv   ? L"https://download.pytorch.org/whl/cu124"
+                                                      : L"https://download.pytorch.org/whl/cpu";
+                    const auto venv_py = fs_root / L".venv" / L"Scripts" / L"python.exe";
+
+                    set_stage("Creating isolated Python 3.12 runtime (1/4)...");
+                    extracted = run_cancelable_setup_command(
+                        uv_exe, L"venv --python 3.12 .venv", fs_root, *task->ctrl, extract_err);
+
+                    if (extracted) {
+                        set_stage(has_nv ? "Installing PyTorch CUDA runtime (2/4)..."
+                                         : "Installing PyTorch CPU runtime (2/4)...");
+                        extracted = run_cancelable_setup_command(
+                            uv_exe,
+                            std::format(L"pip install --python \"{}\" torch torchaudio --index-url {}",
+                                        venv_py.wstring(), torch_i),
+                            fs_root, *task->ctrl, extract_err);
+                    }
+                    if (extracted) {
+                        set_stage("Installing Fish Speech dependencies (3/4)...");
+                        extracted = run_cancelable_setup_command(
+                            uv_exe,
+                            std::format(L"pip install --python \"{}\" -e . huggingface_hub", venv_py.wstring()),
+                            fs_root, *task->ctrl, extract_err);
+                    }
+                    if (extracted) {
+                        set_stage("Downloading Fish Speech 1.5 weights (~1.5 GB) (4/4)...");
+                        extracted = run_cancelable_setup_command(
+                            venv_py,
+                            L"-c \"from huggingface_hub import snapshot_download; "
+                            L"snapshot_download('fishaudio/fish-speech-1.5', local_dir='checkpoints/fish-speech-1.5')\"",
+                            fs_root, *task->ctrl, extract_err);
+                    }
+                    if (extracted) {
+                        std::filesystem::create_directories(fs_root / L"references", ec);
+                    }
+                    if (task->ctrl->cancel.load(std::memory_order_acquire)) {
+                        std::filesystem::remove_all(ext_root, ec);
+                        {
+                            const std::lock_guard lock{mu_};
+                            task->snap.state = DownloadState::cancelled;
+                            task->snap.error = "Setup cancelled";
+                            task->snap.status_detail.clear();
+                        }
+                        if (on_finished) { on_finished(copy.id, false); }
+                        if (on_wake) { on_wake(); }
+                        return;
+                    }
+                }
+            }
 
             if (extracted && (copy.kind == ModelKind::llama_runtime || copy.kind == ModelKind::sherpa_runtime)) {
                 const std::string      vdir = (copy.kind == ModelKind::llama_runtime)
@@ -1373,18 +1776,22 @@ bool ModelManager::delete_installed(std::string_view id, std::string* err_out)
         std::filesystem::remove_all(text::widen(paths::llama_runtime_dir()), ec);
     } else if (e->kind == ModelKind::sherpa_runtime) {
         std::filesystem::remove_all(text::widen(paths::sherpa_runtime_dir()), ec);
-    } else if ((e->kind == ModelKind::whisper_asr || e->kind == ModelKind::tts_model) && is_archive_file(e->filename)) {
+    } else if (e->kind == ModelKind::tts_server ||
+               ((e->kind == ModelKind::whisper_asr || e->kind == ModelKind::tts_model) && is_archive_file(e->filename))) {
         std::filesystem::remove_all(text::widen(path_for(*e)), ec);
         std::filesystem::remove(text::widen(paths::join(paths::models_dir(), e->filename + ".tmp")), ec);
+        std::filesystem::remove(text::widen(paths::join(paths::models_dir(), e->filename + ".tmp.meta")), ec);
     } else {
         const auto p = std::filesystem::path{text::widen(path_for(*e))};
         std::filesystem::remove(p, ec);
         std::filesystem::remove(text::widen(path_for(*e) + ".tmp"), ec);
+        std::filesystem::remove(text::widen(path_for(*e) + ".tmp.meta"), ec);
         if (!e->extra_filename.empty()) {
             const std::string ep = paths::join(paths::models_dir(), e->extra_filename);
             std::error_code   ep_ec;
             std::filesystem::remove(text::widen(ep), ep_ec);
             std::filesystem::remove(text::widen(ep + ".tmp"), ep_ec);
+            std::filesystem::remove(text::widen(ep + ".tmp.meta"), ep_ec);
         }
     }
 

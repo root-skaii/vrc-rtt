@@ -53,15 +53,13 @@ VRChat can be heavy on your CPU and graphics card, so these options keep VRC-RTT
 - **Speaker Gender & Custom Prompt**: Optional gender hint for languages where phrasing changes by speaker gender, plus an advanced option to write your own translation instructions.
 
 ### Voice Readback / TTS (Optional)
-Want translations read aloud into your headphones or routed to another voice app or game through a virtual mic cable? Toggle between **Auto (Simple)** and **Custom (Advanced)** right inside **Settings -> Translation & OSC**:
-- **Auto (Simple)** *(Recommended for new users)*: Pick your direction (**Incoming**, **Outgoing**, or **Both**) and click **Auto-Setup Voice** to install the full Sherpa-ONNX CPU runtime + language-matched neural voice pack (`Supertonic 3` for 25+ languages, `Piper XiaoYa FP32` for Mandarin Chinese) with zero GPU VRAM usage. Automatically detects Virtual Audio Cables for **Outgoing** speech.
-- **Custom (Advanced)** *(Per-pair configurable)*:
-  - **Off**: Text only (default).
-  - **Windows**: Built-in Windows OneCore / Natural & SAPI5 voices for languages with an installed Windows Speech pack.
-  - **VOICEVOX**: Connects to local VOICEVOX (`http://127.0.0.1:50021`) with optional managed auto-launch sidecar.
-  - **OpenAI**: Connects to any OpenAI `/v1/audio/speech` server (Kokoro-FastAPI, Qwen3-TTS, Irodori-TTS, OpenAI) with optional managed auto-launch & idle VRAM unload sidecar.
-  - **Sherpa**: In-process CPU neural TTS with streaming sentence playback, decoupled audio thread, model selector (`Supertonic 3`, `Kokoro v1.1 FP32`, `Piper XiaoYa / Chaowen FP32`, `Meta MMS Thai`, `VITS Bronya`), speaker picker, and thread/denoise-step/silence controls (defaults to **4 threads** and **5 flow steps**; keep S2T on GPU when using Local TTS to avoid CPU contention).
-- **Turn-Taking & Mic Passthrough**: Optionally waits for peer silence before speaking outgoing TTS, and provides a 1-click **TTS: On / Off** Mic Passthrough toggle in the **Live** footer (plus an optional global hotkey).
+Want translations read aloud into your headphones or routed to another voice app or game through a virtual mic cable? Pick an engine and direction (**Incoming**, **Outgoing**, or **Both**) inside **Settings -> Translation & OSC** - VRC-RTT automatically detects Virtual Audio Cables for outgoing speech and remembers your engine, model, and voice per language pair:
+- **Off**: Text only (default).
+- **Windows**: Built-in Windows OneCore / Natural & SAPI5 voices for languages with an installed Windows Speech pack.
+- **VOICEVOX / Aivis**: 1-click presets for **AivisSpeech** (`:10101`, natural Style-Bert-VITS2 Japanese) and **VOICEVOX** (`:50021`, anime character voices) that automatically detect local installations and configure the GPU auto-launch sidecar.
+- **OpenAI**: 1-click presets for **Kokoro Local** (`:8880`) and **OpenAI Cloud** (`tts-1`), plus any OpenAI `/v1/audio/speech` server.
+- **Sherpa Local**: In-process CPU neural TTS (0 VRAM) with 1-click **Auto-Setup Voice**, streaming sentence playback, model selector (`Supertonic 3`, `Kokoro v1.1 FP32`, `Piper XiaoYa / Chaowen FP32`, `Meta MMS Thai`, `VITS Bronya`), and speaker picker.
+- **Advanced TTS & Sidecar Settings**: Expand the collapsible section at the bottom of the card to customize server URLs, raw Speaker IDs, managed GPU sidecar arguments & idle unload, Sherpa CPU threads / flow denoise steps / silence scale, turn-taking (`Wait for peer silence`), and the global **Mic Passthrough** hotkey.
 
 ### Desktop Mini-HUD & Window
 - Pin or reset your **Quick Language Presets** shown on the Live top bar.

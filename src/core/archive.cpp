@@ -1,5 +1,6 @@
 #include "core/archive.hpp"
 
+#include "core/http_client.hpp"
 #include "core/log.hpp"
 #include "core/paths.hpp"
 #include "core/text.hpp"
@@ -376,6 +377,80 @@ bool extract_with_windows_tar(std::string_view archive_path,
     return true;
 }
 
+bool extract_with_7z(std::string_view archive_path,
+                     std::string_view dest_dir,
+                     std::string*     err_out)
+{
+    (void)paths::ensure_dir(dest_dir);
+
+    auto env_dir = [](const wchar_t* name) -> std::filesystem::path {
+        wchar_t buf[MAX_PATH]{};
+        const DWORD n = ::GetEnvironmentVariableW(name, buf, MAX_PATH);
+        return (n > 0 && n < MAX_PATH) ? std::filesystem::path{buf} : std::filesystem::path{};
+    };
+
+    std::filesystem::path exe_path;
+    std::error_code       ec;
+    const std::filesystem::path cached_7zr =
+        std::filesystem::path{text::widen(paths::join(paths::models_dir(), "tools"))} / L"7zr.exe";
+
+    const std::filesystem::path candidates[] = {
+        env_dir(L"ProgramFiles") / L"7-Zip" / L"7z.exe",
+        env_dir(L"ProgramFiles(x86)") / L"7-Zip" / L"7z.exe",
+        cached_7zr,
+    };
+    for (const auto& c : candidates) {
+        if (!c.empty() && std::filesystem::is_regular_file(c, ec) && std::filesystem::file_size(c, ec) > 0) {
+            exe_path = c;
+            break;
+        }
+    }
+
+    if (exe_path.empty()) {
+        (void)paths::ensure_dir(text::narrow(cached_7zr.parent_path().wstring()));
+        CancelableDownload ctrl{};
+        log::info("ARCHIVE", "Downloading standalone 7zr.exe (~600 KB) to extract .7z archive...");
+        const auto dr = http_download_file(
+            "https://www.7-zip.org/a/7zr.exe",
+            text::narrow(cached_7zr.wstring()),
+            {}, ctrl, 30000);
+        if (!dr.ok || !std::filesystem::is_regular_file(cached_7zr, ec)) {
+            if (err_out) {
+                *err_out = "Could not obtain 7zr.exe to extract .7z archive" +
+                           (dr.error.empty() ? std::string{} : (": " + dr.error));
+            }
+            return false;
+        }
+        exe_path = cached_7zr;
+    }
+
+    const std::wstring cmd = std::format(L"\"{}\" x -y \"{}\" \"-o{}\"",
+                                         exe_path.wstring(),
+                                         text::widen(archive_path),
+                                         text::widen(dest_dir));
+    std::wstring mut = cmd;
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(nullptr, mut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (err_out) { *err_out = "Failed to launch 7z extractor (code " + std::to_string(::GetLastError()) + ")"; }
+        return false;
+    }
+    ::WaitForSingleObject(pi.hProcess, 1200000);
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    if (exit_code != 0) {
+        if (err_out) { *err_out = "7z extractor exited with code " + std::to_string(exit_code); }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool extract_tar_bz2(std::string_view archive_path,
@@ -488,6 +563,9 @@ bool extract_archive(std::string_view archive_path,
     const std::string lo = text::to_lower_ascii(archive_path);
     if (lo.ends_with(".tar.bz2") || lo.ends_with(".tbz2") || lo.ends_with(".tbz")) {
         return extract_tar_bz2(archive_path, dest_dir, err_out);
+    }
+    if (lo.ends_with(".7z") || lo.ends_with(".7z.001")) {
+        return extract_with_7z(archive_path, dest_dir, err_out);
     }
     return extract_with_windows_tar(archive_path, dest_dir, err_out);
 }
