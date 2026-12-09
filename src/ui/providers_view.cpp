@@ -261,10 +261,9 @@ void Shell::draw_providers_view(Painter& p, const pipeline::PipelineSnapshot& sn
                 }
             } else {
                 const std::pair<const char*, const char*> oc_def[] = {
-                    {"qwen3.8-flash",      "qwen3.8-flash (Recommended)"},
-                    {"claude-haiku-5-5",   "claude-haiku-5-5"},
-                    {"glm-5.3-flash",      "glm-5.3-flash"},
-                    {"deepseek-v4.1-flash","deepseek-v4.1-flash"},
+                    {"qwen3.8-flash",    "qwen3.8-flash (Recommended)"},
+                    {"claude-haiku-5-5", "claude-haiku-5-5"},
+                    {"glm-5.3-flash",    "glm-5.3-flash"},
                 };
                 for (const auto& [id, lbl] : oc_def) {
                     oc_ids.emplace_back(id);

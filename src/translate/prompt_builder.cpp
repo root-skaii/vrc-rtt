@@ -159,6 +159,7 @@ core::Json build_chat_messages(const TranslationRequest& req,
         sys = std::format(
             "You are a real-time VRChat speech translator between {} and {}. "
             "Translate accurately and naturally for spoken conversation. Reconstruct obvious speech-recognition homophone slips, swallowed letters, or slurred syllables from phonetics and context. "
+            "For short 1-2 word replies or VRChat/gaming slang, translate concisely by colloquial meaning and NEVER invent extra sentences that were not spoken. "
             "Keep VR distinct from VRChat (never expand VR into VRChat). "
             "Output ONLY the final translation text with no explanations or quotes.",
             src_lang.name, dst_lang.name);
@@ -166,7 +167,7 @@ core::Json build_chat_messages(const TranslationRequest& req,
         sys = std::format(
             "You are a high-precision real-time VRChat voice translator between {} and {}.\n"
             "Rules:\n"
-            "1. Input comes from live speech recognition (ASR) of fast or imperfect speech and may contain phonetic mishearings, dropped/swallowed syllables, garbled partial words, stutters/repeats, or filler noise. Reconstruct the speaker's intended meaning from phonetics and conversation history the way a native listener would (never translate garbled syllables literally), and produce clean, natural spoken phrasing silently.\n"
+            "1. Input comes from live speech recognition (ASR) of fast or imperfect speech and may contain phonetic mishearings, dropped/swallowed syllables, garbled partial words, stutters/repeats, or filler noise. Reconstruct the speaker's intended meaning from phonetics and conversation history the way a native listener would (never translate garbled syllables literally), and produce clean, natural spoken phrasing silently. For crisp 1-2 word replies or gaming/VRChat slang, use conversation context and colloquial sense rather than literal dictionary meanings, and NEVER invent extra clauses or full sentences that were not spoken.\n"
             "{}"
             "3. Keep translations concise (VRChat chatbox max 144 chars when sending to VRChat). Keep VR distinct from VRChat (never expand VR into VRChat).\n"
             "4. Register (ALWAYS override the tone of earlier context turns if needed): {}\n"

@@ -380,8 +380,13 @@ bool Settings::load(std::string_view path)
     peer_vad_min_silence_ms = std::clamp(cfg.get_int("audio", "peer_vad_min_silence_ms", peer_vad_min_silence_ms), 180, 1500);
     vad_min_speech_ms  = std::clamp(cfg.get_int("audio", "vad_min_speech_ms", vad_min_speech_ms), 80, 800);
     vad_max_speech_ms  = std::clamp(cfg.get_int("audio", "vad_max_speech_ms", vad_max_speech_ms), 3000, 20000);
-    adaptive_endpoint  = cfg.get_bool("audio", "adaptive_endpoint", adaptive_endpoint);
-    gtcrn_mic_denoiser = cfg.get_bool("audio", "gtcrn_mic_denoiser", gtcrn_mic_denoiser);
+    adaptive_endpoint       = cfg.get_bool("audio", "adaptive_endpoint", adaptive_endpoint);
+    peer_auto_gain          = cfg.get_bool("audio", "peer_auto_gain", peer_auto_gain);
+    peer_center_focus       = std::clamp(cfg.get_int("audio", "peer_center_focus", peer_center_focus), 0, 2);
+    peer_dpdfnet_enabled    = cfg.get_bool("audio", "peer_dpdfnet_enabled", peer_dpdfnet_enabled);
+    peer_ced_tagger_enabled = cfg.get_bool("audio", "peer_ced_tagger_enabled", peer_ced_tagger_enabled);
+    peer_skip_pure_sfx      = cfg.get_bool("audio", "peer_skip_pure_sfx", peer_skip_pure_sfx);
+    gtcrn_mic_denoiser      = cfg.get_bool("audio", "gtcrn_mic_denoiser", gtcrn_mic_denoiser);
     sync_vrchat_mute   = cfg.get_bool("audio", "sync_vrchat_mute", sync_vrchat_mute);
 
     if (auto w = cfg.get("asr", "whisper_id", active_whisper_id); !w.empty()) { active_whisper_id = std::string{w}; }
@@ -449,7 +454,22 @@ bool Settings::load(std::string_view path)
         }
     }
     if (auto l = cfg.get("translate", "local_llm_id", active_local_llm_id); !l.empty()) {
-        active_local_llm_id = std::string{l};
+        // Migrate removed/redundant local GGUF IDs cleanly to their direct successors.
+        if (l == "hymt3-1.8b-q8" || l == "qwen3.5-2b-q4") {
+            active_local_llm_id = "hymt3-1.8b-q4";
+        } else if (l == "hymt3-30b-a3b-q4") {
+            active_local_llm_id = "hymt3-7b-q4";
+        } else if (l == "plamo-3-translate-8b-q4") {
+            active_local_llm_id = "plamo-3-translate-2b-q4";
+        } else if (l == "tiny-aya-global-q4") {
+            active_local_llm_id = "gemma-4-e2b-it-q4";
+        } else if (l == "qwen3.5-0.8b-q4") {
+            active_local_llm_id = "plamo-3-translate-0.8b-q4";
+        } else if (l == "qwen3.5-9b-q4") {
+            active_local_llm_id = "qwen3.5-4b-q4";
+        } else {
+            active_local_llm_id = std::string{l};
+        }
     }
     local_llm_gpu        = cfg.get_bool("translate", "local_llm_gpu", local_llm_gpu);
     local_llm_gpu_layers = std::clamp(cfg.get_int("translate", "local_llm_gpu_layers", local_llm_gpu_layers), 0, 99);
@@ -510,6 +530,17 @@ bool Settings::load(std::string_view path)
 
     file_log_enabled   = cfg.get_bool("logs", "file_log", file_log_enabled);
     save_session_jsonl = cfg.get_bool("logs", "save_session_jsonl", save_session_jsonl);
+
+    recorder_ring_enabled        = cfg.get_bool("recorder", "ring_enabled", recorder_ring_enabled);
+    recorder_ring_seconds        = std::clamp(cfg.get_int("recorder", "ring_seconds", recorder_ring_seconds), 15, 90);
+    recorder_include_mic         = cfg.get_bool("recorder", "include_mic", recorder_include_mic);
+    recorder_clip_hotkey_enabled = cfg.get_bool("recorder", "clip_hotkey_enabled", recorder_clip_hotkey_enabled);
+    if (auto ch = cfg.get("recorder", "clip_chord", {}); !ch.empty()) {
+        strata::key_chord parsed{};
+        if (strata::chord_from_string(ch, parsed)) { recorder_clip_chord = parsed; }
+    }
+    recorder_session_quality = std::clamp(cfg.get_int("recorder", "session_quality", recorder_session_quality), 0, 1);
+    recorder_max_disk_mb     = std::clamp(cfg.get_int("recorder", "max_disk_mb", recorder_max_disk_mb), 128, 65536);
     return true;
 }
 
@@ -572,6 +603,11 @@ bool Settings::save(std::string_view path) const
     cfg.set_int("audio", "vad_min_speech_ms", vad_min_speech_ms);
     cfg.set_int("audio", "vad_max_speech_ms", vad_max_speech_ms);
     cfg.set_bool("audio", "adaptive_endpoint", adaptive_endpoint);
+    cfg.set_bool("audio", "peer_auto_gain", peer_auto_gain);
+    cfg.set_int("audio", "peer_center_focus", peer_center_focus);
+    cfg.set_bool("audio", "peer_dpdfnet_enabled", peer_dpdfnet_enabled);
+    cfg.set_bool("audio", "peer_ced_tagger_enabled", peer_ced_tagger_enabled);
+    cfg.set_bool("audio", "peer_skip_pure_sfx", peer_skip_pure_sfx);
     cfg.set_bool("audio", "gtcrn_mic_denoiser", gtcrn_mic_denoiser);
     cfg.set_bool("audio", "sync_vrchat_mute", sync_vrchat_mute);
 
@@ -661,6 +697,14 @@ bool Settings::save(std::string_view path) const
 
     cfg.set_bool("logs", "file_log", file_log_enabled);
     cfg.set_bool("logs", "save_session_jsonl", save_session_jsonl);
+
+    cfg.set_bool("recorder", "ring_enabled", recorder_ring_enabled);
+    cfg.set_int("recorder", "ring_seconds", recorder_ring_seconds);
+    cfg.set_bool("recorder", "include_mic", recorder_include_mic);
+    cfg.set_bool("recorder", "clip_hotkey_enabled", recorder_clip_hotkey_enabled);
+    cfg.set("recorder", "clip_chord", strata::chord_to_string(recorder_clip_chord));
+    cfg.set_int("recorder", "session_quality", recorder_session_quality);
+    cfg.set_int("recorder", "max_disk_mb", recorder_max_disk_mb);
 
     return cfg.save_file(path);
 }

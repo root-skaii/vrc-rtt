@@ -89,6 +89,14 @@ std::string sessions_dir()
     return join(config_dir(), "sessions");
 }
 
+std::string recordings_dir()
+{
+    if (is_portable()) { return join(exe_dir(), "recordings"); }
+    std::string local = known_folder(FOLDERID_LocalAppData);
+    if (local.empty()) { return join(exe_dir(), "recordings"); }
+    return join(join(local, "VRC-RTT"), "recordings");
+}
+
 std::string settings_file()
 {
     if (is_portable() && file_exists(join(exe_dir(), "vrc-rtt.ini"))) {

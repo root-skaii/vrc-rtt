@@ -1,11 +1,16 @@
 #include "asr/hallucination_filter.hpp"
 #include "asr/qwen_asr_engine.hpp"
 #include "asr/sherpa_engine.hpp"
+#include "asr/vad_segmenter.hpp"
 #include "asr/whisper_engine.hpp"
+#include "audio/flight_recorder.hpp"
+#include "audio/noise_suppressor.hpp"
+#include "audio/resampler.hpp"
 #include "audio/sherpa_tts_engine.hpp"
 #include "core/env.hpp"
 #include "core/glossary.hpp"
 #include "core/json.hpp"
+#include "core/languages.hpp"
 #include "core/log.hpp"
 #include "core/models.hpp"
 #include "core/paths.hpp"
@@ -51,7 +56,13 @@ std::string read_text_file(const std::string& path)
     return s;
 }
 
-bool load_wav_16k_mono(const std::string& path, std::vector<float>& out, std::string& err)
+struct RawWavData {
+    int                sample_rate{};
+    int                channels{};
+    std::vector<float> interleaved;
+};
+
+bool load_wav_raw(const std::string& path, RawWavData& out, std::string& err)
 {
     std::ifstream f(std::filesystem::path(core::text::widen(path)), std::ios::binary);
     if (!f) {
@@ -103,52 +114,63 @@ bool load_wav_16k_mono(const std::string& path, std::vector<float>& out, std::st
         return false;
     }
 
-    std::vector<float> mono;
+    out.sample_rate = static_cast<int>(sr);
+    out.channels    = static_cast<int>(channels);
+    out.interleaved.clear();
+
     if (audio_fmt == 1 && bps == 16) {
-        const std::size_t frames = data_len / (2u * channels);
-        mono.resize(frames);
-        for (std::size_t i = 0; i < frames; ++i) {
-            double sum = 0.0;
-            for (std::uint16_t ch = 0; ch < channels; ++ch) {
-                const std::size_t off = data_off + (i * channels + ch) * 2u;
-                const auto s = static_cast<std::int16_t>(rd16(off));
-                sum += static_cast<double>(s) / 32768.0;
-            }
-            mono[i] = static_cast<float>(sum / static_cast<double>(channels));
+        const std::size_t total_samples = data_len / 2u;
+        out.interleaved.resize(total_samples);
+        for (std::size_t i = 0; i < total_samples; ++i) {
+            const auto s       = static_cast<std::int16_t>(rd16(data_off + i * 2u));
+            out.interleaved[i] = static_cast<float>(static_cast<double>(s) / 32768.0);
         }
     } else if (audio_fmt == 3 && bps == 32) {
-        const std::size_t frames = data_len / (4u * channels);
-        mono.resize(frames);
-        for (std::size_t i = 0; i < frames; ++i) {
-            double sum = 0.0;
-            for (std::uint16_t ch = 0; ch < channels; ++ch) {
-                float v = 0.0f;
-                std::memcpy(&v, bytes.data() + data_off + (i * channels + ch) * 4u, 4);
-                sum += static_cast<double>(v);
-            }
-            mono[i] = static_cast<float>(sum / static_cast<double>(channels));
+        const std::size_t total_samples = data_len / 4u;
+        out.interleaved.resize(total_samples);
+        for (std::size_t i = 0; i < total_samples; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, bytes.data() + data_off + i * 4u, 4);
+            out.interleaved[i] = std::isfinite(v) ? v : 0.0f;
         }
     } else {
         err = "Unsupported WAV format (fmt=" + std::to_string(audio_fmt) + ", bps=" + std::to_string(bps) + ")";
         return false;
     }
+    return true;
+}
 
-    if (sr == 16000u) {
+double linear_to_dbfs(double v) noexcept
+{
+    if (v <= 1e-7) { return -140.0; }
+    return 20.0 * std::log10(v);
+}
+
+bool load_wav_16k_mono(const std::string& path, std::vector<float>& out, std::string& err)
+{
+    RawWavData raw{};
+    if (!load_wav_raw(path, raw, err)) { return false; }
+    const std::size_t ch     = static_cast<std::size_t>(raw.channels);
+    const std::size_t frames = raw.interleaved.size() / ch;
+    std::vector<float> mono(frames);
+    const float inv_ch = 1.0f / static_cast<float>(ch);
+    for (std::size_t i = 0; i < frames; ++i) {
+        float sum = 0.0f;
+        for (std::size_t c = 0; c < ch; ++c) {
+            sum += raw.interleaved[i * ch + c];
+        }
+        mono[i] = std::clamp(sum * inv_ch, -1.0f, 1.0f);
+    }
+
+    if (raw.sample_rate == 16000) {
         out = std::move(mono);
         return true;
     }
 
-    // Simple linear resampler to 16 kHz.
-    const double      ratio   = static_cast<double>(sr) / 16000.0;
-    const std::size_t out_len = static_cast<std::size_t>(std::llround(static_cast<double>(mono.size()) / ratio));
-    out.resize(out_len);
-    for (std::size_t i = 0; i < out_len; ++i) {
-        const double      src_pos = static_cast<double>(i) * ratio;
-        const std::size_t idx0    = (std::min)(static_cast<std::size_t>(src_pos), mono.size() - 1);
-        const std::size_t idx1    = (std::min)(idx0 + 1, mono.size() - 1);
-        const double      frac    = src_pos - static_cast<double>(idx0);
-        out[i]                    = static_cast<float>(mono[idx0] * (1.0 - frac) + mono[idx1] * frac);
-    }
+    audio::SincResampler resampler;
+    resampler.configure(raw.sample_rate, 16000);
+    out.clear();
+    resampler.process(mono, out);
     return true;
 }
 
@@ -778,6 +800,459 @@ int run_concurrent_bench(const std::string& asr_model_id,
     return 0;
 }
 
+struct PipelineBenchOpts {
+    std::string input_path;
+    std::string vad_id{"silero-vad-v6"};
+    std::string asr_model_id{"none"}; // "none" = fast DSP+VAD-only sweep
+    std::string default_lang{"auto"};
+    bool        use_gpu{true};
+    int         threads{6};
+    int         beam_size{1};
+    bool        dyn_ctx{true};
+    int         port{18897};
+    float       gain{1.2f};
+    int         ns_level{0}; // 0=Off, 1=HPF 85Hz, 2=Standard Wiener, 3=Strong Wiener
+    int         center_focus{0}; // 0=Off, 1=Gentle, 2=Focused (STFT Stereo Center-Focus)
+    bool        use_agc{false};
+    bool        use_gtcrn{false};
+    float       vad_threshold{0.38f};
+    int         min_silence_ms{580};
+    int         min_speech_ms{180};
+    int         soft_split_ms{4600};
+    int         max_speech_ms{9500};
+    bool        adaptive_endpoint{false};
+    bool        lock_script{true};
+};
+
+int run_pipeline_bench(const PipelineBenchOpts& opt)
+{
+    core::ModelManager models;
+
+    // Parse input: either a JSON manifest array OR a single WAV file path
+    core::Json manifest = core::Json::array();
+    if (opt.input_path.ends_with(".wav") || opt.input_path.ends_with(".WAV")) {
+        core::Json item = core::Json::object();
+        item.set("id", core::text::narrow(std::filesystem::path{core::text::widen(opt.input_path)}.stem().wstring()));
+        item.set("wav", opt.input_path);
+        item.set("lang", opt.default_lang);
+        item.set("expect_speech", true);
+        manifest.push(std::move(item));
+    } else {
+        const std::string txt = read_text_file(opt.input_path);
+        const auto        j   = core::Json::parse(txt);
+        if (!j || !j->is_array()) {
+            std::cerr << "Invalid pipeline manifest JSON (expected array or .wav): " << opt.input_path << "\n";
+            return 4;
+        }
+        manifest = *j;
+    }
+
+    // 1. Load VAD engine (Silero v6 or TEN VAD)
+    asr::WhisperEngine                      vad_host_whisper;
+    std::unique_ptr<asr::SileroVadInstance> silero_vad;
+    asr::SherpaTenVadInstance               ten_vad;
+    bool                                    vad_loaded = false;
+    if (opt.vad_id == "ten-vad") {
+        if (!models.is_installed("ten-vad")) {
+            std::cerr << "TEN VAD not installed\n";
+            return 3;
+        }
+        vad_loaded = ten_vad.load(models.sherpa_dll_path(), models.path_for_id("ten-vad"), opt.vad_threshold, 1);
+    } else {
+        if (!models.is_installed("silero-vad-v6")) {
+            std::cerr << "Silero VAD v6 not installed\n";
+            return 3;
+        }
+        (void)vad_host_whisper.ensure_dll_loaded(nullptr);
+        silero_vad = vad_host_whisper.create_vad();
+        vad_loaded = silero_vad && silero_vad->load(models.path_for_id("silero-vad-v6"), 1);
+    }
+
+    // 2. Optional GTCRN denoiser
+    asr::SherpaGtcrnDenoiser gtcrn;
+    bool                     gtcrn_loaded = false;
+    if (opt.use_gtcrn && models.is_installed("gtcrn-denoiser")) {
+        gtcrn_loaded = gtcrn.load(models.sherpa_dll_path(), models.path_for_id("gtcrn-denoiser"), 1);
+    }
+
+    // 3. Optional ASR engine (skip when --model none)
+    const bool           want_asr  = !opt.asr_model_id.empty() && opt.asr_model_id != "none";
+    const bool           is_qwen   = opt.asr_model_id.starts_with("qwen3-asr-");
+    const bool           is_sherpa = opt.asr_model_id.starts_with("sherpa-");
+    asr::WhisperEngine   whisper;
+    asr::QwenAsrEngine   qwen;
+    asr::SherpaAsrEngine sherpa;
+    bool                 asr_loaded = false;
+    std::string          asr_err;
+
+    if (want_asr) {
+        if (!models.is_installed(opt.asr_model_id)) {
+            std::cerr << "ASR model not installed: " << opt.asr_model_id << "\n";
+            return 3;
+        }
+        if (is_qwen) {
+            asr_loaded = qwen.load_model(models.llama_server_exe_path(),
+                                         models.path_for_id(opt.asr_model_id),
+                                         models.extra_path_for_id(opt.asr_model_id),
+                                         opt.use_gpu, opt.port, &asr_err, opt.threads, -1, false, false);
+        } else if (is_sherpa) {
+            asr_loaded = sherpa.load_model(models.sherpa_dll_path(),
+                                           models.path_for_id(opt.asr_model_id),
+                                           opt.asr_model_id, opt.threads, &asr_err,
+                                           opt.default_lang.empty() ? std::string_view{"auto"} : std::string_view{opt.default_lang});
+        } else {
+            asr_loaded = whisper.load_model(models.path_for_id(opt.asr_model_id), opt.use_gpu, &asr_err, "en", -1);
+        }
+    }
+
+    const core::Glossary glossary = core::Glossary::defaults();
+
+    core::Json root = core::Json::object();
+    root.set("mode", "pipeline");
+    root.set("vad_id", opt.vad_id);
+    root.set("vad_loaded", vad_loaded);
+    root.set("asr_model_id", opt.asr_model_id);
+    root.set("asr_loaded", asr_loaded);
+    if (!asr_err.empty()) { root.set("asr_load_error", asr_err); }
+    root.set("gtcrn_loaded", gtcrn_loaded);
+    root.set("gain", static_cast<double>(opt.gain));
+    root.set("ns_level", opt.ns_level);
+    root.set("use_agc", opt.use_agc);
+    root.set("vad_threshold", static_cast<double>(opt.vad_threshold));
+    root.set("min_silence_ms", opt.min_silence_ms);
+    root.set("min_speech_ms", opt.min_speech_ms);
+    root.set("soft_split_ms", opt.soft_split_ms);
+    root.set("max_speech_ms", opt.max_speech_ms);
+    root.set("adaptive_endpoint", opt.adaptive_endpoint);
+
+    if (!vad_loaded || (want_asr && !asr_loaded)) {
+        std::cout << root.dump(true) << "\n";
+        return 1;
+    }
+
+    core::Json results = core::Json::array();
+    double     total_audio_s        = 0.0;
+    double     non_speech_audio_s   = 0.0;
+    int        speech_clips_total   = 0;
+    int        speech_clips_hit     = 0;
+    int        non_speech_triggers  = 0;
+    int        non_speech_kept      = 0;
+    int        total_utterances     = 0;
+    int        total_kept           = 0;
+    int        total_filtered       = 0;
+
+    for (const auto& item : *manifest.as_array()) {
+        const std::string clip_id  = item.find("id") ? std::string{item.find("id")->as_string()} : "";
+        const std::string wav_path = item.find("wav") ? std::string{item.find("wav")->as_string()} : "";
+        const std::string lang     = item.find("lang") && !item.find("lang")->as_string().empty()
+            ? std::string{item.find("lang")->as_string()}
+            : opt.default_lang;
+        const std::string ref      = item.find("ref") ? std::string{item.find("ref")->as_string()} : "";
+        const std::string tag      = item.find("tag") ? std::string{item.find("tag")->as_string()} : "";
+        bool expect_speech         = true;
+        if (const auto* es = item.find("expect_speech")) {
+            expect_speech = es->as_bool(true);
+        } else if (tag == "music_only" || tag == "noise_only" || tag == "silence") {
+            expect_speech = false;
+        }
+
+        core::Json row = core::Json::object();
+        row.set("id", clip_id);
+        row.set("wav", wav_path);
+        row.set("lang", lang);
+        row.set("tag", tag);
+        row.set("ref", ref);
+        row.set("expect_speech", expect_speech);
+
+        RawWavData  raw{};
+        std::string werr;
+        if (!load_wav_raw(wav_path, raw, werr)) {
+            row.set("ok", false);
+            row.set("error", werr);
+            results.push(std::move(row));
+            continue;
+        }
+
+        const std::size_t ch           = static_cast<std::size_t>(raw.channels);
+        const std::size_t total_frames = raw.interleaved.size() / ch;
+        const double      dur_s        = static_cast<double>(total_frames) / static_cast<double>(raw.sample_rate);
+        total_audio_s += dur_s;
+        if (expect_speech) { ++speech_clips_total; }
+        else { non_speech_audio_s += dur_s; }
+
+        // Acoustic diagnostics on raw pre-gain audio (32 ms frames)
+        const std::size_t diag_hop = static_cast<std::size_t>(std::max(1, (raw.sample_rate * 32) / 1000));
+        std::vector<double> frame_rms_db;
+        std::vector<float>  stereo_corrs;
+        double              overall_sq   = 0.0;
+        double              overall_peak = 0.0;
+        for (std::size_t pos = 0; pos < total_frames; pos += diag_hop) {
+            const std::size_t n = std::min(diag_hop, total_frames - pos);
+            double fsq = 0.0;
+            for (std::size_t f = 0; f < n; ++f) {
+                double m = 0.0;
+                for (std::size_t c = 0; c < ch; ++c) {
+                    const double v = static_cast<double>(raw.interleaved[(pos + f) * ch + c]);
+                    m += v;
+                    const double a = std::abs(v);
+                    if (a > overall_peak) { overall_peak = a; }
+                }
+                m /= static_cast<double>(ch);
+                fsq += m * m;
+                overall_sq += m * m;
+            }
+            const double frms = std::sqrt(fsq / static_cast<double>(n));
+            frame_rms_db.push_back(linear_to_dbfs(frms));
+            if (raw.channels >= 2 && frms > 1e-4) {
+                const std::span<const float> slice{
+                    raw.interleaved.data() + pos * ch, n * ch};
+                stereo_corrs.push_back(audio::compute_stereo_correlation(slice, raw.channels));
+            }
+        }
+        const double overall_rms = total_frames > 0 ? std::sqrt(overall_sq / static_cast<double>(total_frames)) : 0.0;
+        std::sort(frame_rms_db.begin(), frame_rms_db.end());
+        const double p10_db = frame_rms_db.empty() ? -140.0 : frame_rms_db[frame_rms_db.size() / 10];
+        const double p95_db = frame_rms_db.empty() ? -140.0 : frame_rms_db[(frame_rms_db.size() * 95) / 100];
+        double       sc_mean = 1.0;
+        double       sc_p25  = 1.0;
+        if (!stereo_corrs.empty()) {
+            double ssum = 0.0;
+            for (float v : stereo_corrs) { ssum += static_cast<double>(v); }
+            sc_mean = ssum / static_cast<double>(stereo_corrs.size());
+            std::sort(stereo_corrs.begin(), stereo_corrs.end());
+            sc_p25 = static_cast<double>(stereo_corrs[stereo_corrs.size() / 4]);
+        }
+
+        // Streaming replay through exact VRC-RTT chain (20 ms chunks)
+        audio::SincResampler     resampler;
+        audio::HighPassFilter    hpf;
+        audio::NoiseSuppressor   ns;
+        audio::StreamingAgc      agc;
+        audio::StereoCenterFocus cf;
+        asr::VadSegmenter        seg;
+
+        resampler.configure(raw.sample_rate, 16000);
+        hpf.configure(16000.0f, 80.0f);
+        ns.set_level(static_cast<audio::NoiseSuppressionLevel>(std::clamp(opt.ns_level, 0, 3)));
+        agc.configure(0.095f, 10.0f);
+        cf.set_level(opt.center_focus);
+
+        asr::VadParams vp{};
+        vp.threshold         = opt.vad_threshold;
+        vp.min_speech_ms     = opt.min_speech_ms;
+        vp.min_silence_ms    = opt.min_silence_ms;
+        vp.soft_split_ms     = opt.soft_split_ms;
+        vp.soft_silence_ms   = 160;
+        vp.max_speech_ms     = opt.max_speech_ms;
+        vp.adaptive_endpoint = opt.adaptive_endpoint;
+        vp.emit_partials     = false;
+
+        struct SegRecord {
+            double             start_s{};
+            double             end_s{};
+            std::vector<float> audio_16k;
+        };
+        std::vector<SegRecord> segments;
+        double                 cur_time_s      = 0.0;
+        double                 cur_seg_start_s = 0.0;
+        std::size_t            vad_total_wins  = 0;
+        std::size_t            vad_active_wins = 0;
+
+        seg.configure(vp, {
+            .evaluate_probs = [&](std::span<const float> s, std::vector<float>& probs) {
+                if (opt.vad_id == "ten-vad") {
+                    (void)ten_vad.evaluate(s, probs);
+                } else {
+                    (void)silero_vad->evaluate(s, probs);
+                }
+                for (float pr : probs) {
+                    ++vad_total_wins;
+                    if (pr >= opt.vad_threshold) { ++vad_active_wins; }
+                }
+            },
+            .reset_vad_state = [&] {
+                if (opt.vad_id == "ten-vad") { ten_vad.reset_state(); }
+                else { silero_vad->reset_state(); }
+            },
+            .on_speech_start = [&] {
+                cur_seg_start_s = std::max(0.0, cur_time_s - static_cast<double>(vp.pre_roll_ms) / 1000.0);
+            },
+            .on_partial_audio = {},
+            .on_utterance_complete = [&](std::vector<float> u) {
+                segments.push_back({cur_seg_start_s, cur_time_s, std::move(u)});
+                cur_seg_start_s = cur_time_s;
+            },
+        });
+
+        const auto        t_dsp0    = std::chrono::steady_clock::now();
+        const std::size_t chunk_f   = static_cast<std::size_t>(std::max(1, (raw.sample_rate * 20) / 1000));
+        const float       inv_ch    = 1.0f / static_cast<float>(ch);
+        std::vector<float> mono_in;
+        std::vector<float> mono_16k;
+        std::vector<float> ns_out;
+        mono_in.reserve(chunk_f);
+
+        for (std::size_t pos = 0; pos < total_frames; pos += chunk_f) {
+            const std::size_t n = std::min(chunk_f, total_frames - pos);
+            if (opt.center_focus > 0 && raw.channels >= 2) {
+                const std::span<const float> slice{raw.interleaved.data() + pos * ch, n * ch};
+                cf.process_stereo_to_mono(slice, raw.channels, opt.gain, mono_in);
+            } else {
+                mono_in.resize(n);
+                for (std::size_t f = 0; f < n; ++f) {
+                    float sum = 0.0f;
+                    for (std::size_t c = 0; c < ch; ++c) {
+                        sum += raw.interleaved[(pos + f) * ch + c];
+                    }
+                    mono_in[f] = std::clamp(sum * inv_ch * opt.gain, -1.0f, 1.0f);
+                }
+            }
+            cur_time_s = static_cast<double>(pos + n) / static_cast<double>(raw.sample_rate);
+            mono_16k.clear();
+            resampler.process(mono_in, mono_16k);
+            if (!mono_16k.empty()) {
+                hpf.process_inplace(mono_16k);
+                ns.process(mono_16k, ns_out);
+                if (!ns_out.empty()) {
+                    if (opt.use_agc) {
+                        agc.process_inplace(ns_out);
+                    }
+                    seg.push_samples(ns_out);
+                }
+            }
+        }
+        seg.flush();
+        const auto   t_dsp1     = std::chrono::steady_clock::now();
+        const double dsp_vad_ms = std::chrono::duration<double, std::milli>(t_dsp1 - t_dsp0).count();
+
+        // Run optional GTCRN + ASR + Hallucination Filter on each detected utterance
+        core::Json  utts_j = core::Json::array();
+        std::string combined_text;
+        double      asr_total_ms = 0.0;
+        int         kept_cnt     = 0;
+        int         filt_cnt     = 0;
+
+        for (auto& srec : segments) {
+            core::Json uj = core::Json::object();
+            uj.set("start_s", srec.start_s);
+            uj.set("end_s", srec.end_s);
+            uj.set("audio_s", static_cast<double>(srec.audio_16k.size()) / 16000.0);
+
+            if (opt.use_gtcrn && gtcrn_loaded) {
+                (void)gtcrn.denoise_inplace(srec.audio_16k);
+            }
+
+            if (want_asr) {
+                asr::TranscribeRequest req{};
+                req.samples_16k       = srec.audio_16k;
+                req.language          = lang;
+                req.threads           = opt.threads;
+                req.beam_size         = opt.beam_size;
+                req.dynamic_audio_ctx = opt.dyn_ctx;
+                if (lang != "auto" && !lang.empty()) {
+                    req.initial_prompt = core::find_language(lang).asr_hint;
+                }
+
+                const asr::TranscribeResult res = is_qwen
+                    ? qwen.transcribe(req)
+                    : (is_sherpa ? sherpa.transcribe(req) : whisper.transcribe(0, req));
+                asr_total_ms += res.elapsed_ms;
+                uj.set("asr_ms", res.elapsed_ms);
+                uj.set("raw_text", res.text);
+                uj.set("no_speech_prob", static_cast<double>(res.avg_no_speech_prob));
+
+                if (!res.ok) {
+                    uj.set("kept", false);
+                    uj.set("reject_reason", "asr_error: " + res.error);
+                    ++filt_cnt;
+                } else {
+                    const auto fd = asr::filter_asr_output(
+                        res.text, res.avg_no_speech_prob, glossary.blocked_hallucinations, res.avg_logprob);
+                    bool        keep   = fd.keep;
+                    std::string reason = fd.reject_reason;
+                    if (keep && opt.lock_script && lang != "auto" && !lang.empty() &&
+                        !asr::matches_locked_asr_script(fd.cleaned_text, lang)) {
+                        keep   = false;
+                        reason = "locked_script_mismatch";
+                    }
+                    uj.set("kept", keep);
+                    if (!reason.empty()) { uj.set("reject_reason", reason); }
+                    if (keep) {
+                        const std::string cleaned = core::normalize_asr_text(fd.cleaned_text, lang, glossary);
+                        uj.set("cleaned_text", cleaned);
+                        if (!combined_text.empty()) { combined_text.push_back(' '); }
+                        combined_text += cleaned;
+                        ++kept_cnt;
+                    } else {
+                        ++filt_cnt;
+                    }
+                }
+            } else {
+                // DSP+VAD-only sweep mode: every VAD segment counts as kept
+                uj.set("kept", true);
+                ++kept_cnt;
+            }
+            utts_j.push(std::move(uj));
+        }
+
+        total_utterances += static_cast<int>(segments.size());
+        total_kept += kept_cnt;
+        total_filtered += filt_cnt;
+        if (expect_speech && kept_cnt > 0) { ++speech_clips_hit; }
+        if (!expect_speech) {
+            non_speech_triggers += static_cast<int>(segments.size());
+            non_speech_kept += kept_cnt;
+        }
+
+        row.set("ok", true);
+        row.set("sample_rate", raw.sample_rate);
+        row.set("channels", raw.channels);
+        row.set("duration_s", dur_s);
+        row.set("raw_rms_dbfs", linear_to_dbfs(overall_rms));
+        row.set("raw_peak_dbfs", linear_to_dbfs(overall_peak));
+        row.set("noise_floor_p10_dbfs", p10_db);
+        row.set("speech_peak_p95_dbfs", p95_db);
+        row.set("est_snr_db", p95_db - p10_db);
+        row.set("stereo_corr_mean", sc_mean);
+        row.set("stereo_corr_p25", sc_p25);
+        row.set("vad_speech_ratio", vad_total_wins > 0
+            ? static_cast<double>(vad_active_wins) / static_cast<double>(vad_total_wins)
+            : 0.0);
+        row.set("dsp_vad_ms", dsp_vad_ms);
+        row.set("dsp_vad_rtf", dur_s > 0.0 ? (dsp_vad_ms / 1000.0) / dur_s : 0.0);
+        row.set("asr_total_ms", asr_total_ms);
+        row.set("utterances_detected", static_cast<int>(segments.size()));
+        row.set("utterances_kept", kept_cnt);
+        row.set("utterances_filtered", filt_cnt);
+        row.set("combined_text", combined_text);
+        row.set("utterances", std::move(utts_j));
+        results.push(std::move(row));
+    }
+
+    core::Json summary = core::Json::object();
+    summary.set("clips_total", static_cast<int>(manifest.as_array()->size()));
+    summary.set("total_audio_s", total_audio_s);
+    summary.set("speech_clips_total", speech_clips_total);
+    summary.set("speech_clips_hit", speech_clips_hit);
+    summary.set("speech_recall", speech_clips_total > 0
+        ? static_cast<double>(speech_clips_hit) / static_cast<double>(speech_clips_total)
+        : 1.0);
+    summary.set("non_speech_audio_s", non_speech_audio_s);
+    summary.set("non_speech_vad_triggers", non_speech_triggers);
+    summary.set("non_speech_kept_hallucinations", non_speech_kept);
+    summary.set("false_triggers_per_hour", non_speech_audio_s > 0.0
+        ? static_cast<double>(non_speech_kept) * (3600.0 / non_speech_audio_s)
+        : 0.0);
+    summary.set("total_utterances_detected", total_utterances);
+    summary.set("total_utterances_kept", total_kept);
+    summary.set("total_utterances_filtered", total_filtered);
+
+    root.set("summary", std::move(summary));
+    root.set("results", std::move(results));
+    std::cout << root.dump(true) << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -806,6 +1281,20 @@ int main(int argc, char** argv)
     int         sid           = 0;
     int         iters         = 5;
     float       speed         = 1.0f;
+    // Pipeline replay flags
+    std::string vad_id        = "silero-vad-v6";
+    float       gain          = 1.2f;
+    int         ns_level      = 0;
+    int         center_focus  = 0;
+    bool        use_agc       = false;
+    bool        use_gtcrn     = false;
+    float       vad_threshold = 0.38f;
+    int         min_silence   = 580;
+    int         min_speech    = 180;
+    int         soft_split    = 4600;
+    int         max_speech    = 9500;
+    bool        adaptive_ep   = false;
+    bool        lock_script   = true;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view k{argv[i]};
@@ -832,6 +1321,19 @@ int main(int argc, char** argv)
         else if (k == "--sid")     { sid = std::atoi(v.c_str()); }
         else if (k == "--iters")   { iters = std::atoi(v.c_str()); }
         else if (k == "--speed")   { speed = std::strtof(v.c_str(), nullptr); }
+        else if (k == "--vad")     { vad_id = v; }
+        else if (k == "--gain")    { gain = std::strtof(v.c_str(), nullptr); }
+        else if (k == "--ns-level"){ ns_level = std::atoi(v.c_str()); }
+        else if (k == "--center-focus"){ center_focus = std::atoi(v.c_str()); }
+        else if (k == "--agc")     { use_agc = (v != "0" && v != "false"); }
+        else if (k == "--gtcrn")   { use_gtcrn = (v != "0" && v != "false"); }
+        else if (k == "--vad-thresh"){ vad_threshold = std::strtof(v.c_str(), nullptr); }
+        else if (k == "--min-silence"){ min_silence = std::atoi(v.c_str()); }
+        else if (k == "--min-speech"){ min_speech = std::atoi(v.c_str()); }
+        else if (k == "--soft-split"){ soft_split = std::atoi(v.c_str()); }
+        else if (k == "--max-speech"){ max_speech = std::atoi(v.c_str()); }
+        else if (k == "--adaptive"){ adaptive_ep = (v != "0" && v != "false"); }
+        else if (k == "--lock-script"){ lock_script = (v != "0" && v != "false"); }
     }
 
     if (mode == "asr") {
@@ -850,12 +1352,38 @@ int main(int argc, char** argv)
     if (mode == "concurrent") {
         return run_concurrent_bench(model_id, model2_id, input_path, threads, threads2, steps, iters);
     }
+    if (mode == "pipeline") {
+        PipelineBenchOpts popts{};
+        popts.input_path        = input_path;
+        popts.vad_id            = vad_id;
+        popts.asr_model_id      = model_id.empty() ? "none" : model_id;
+        popts.default_lang      = lang.empty() ? "auto" : lang;
+        popts.use_gpu           = use_gpu;
+        popts.threads           = threads;
+        popts.beam_size         = beam_size;
+        popts.dyn_ctx           = dyn_ctx;
+        popts.port              = port;
+        popts.gain              = gain;
+        popts.ns_level          = ns_level;
+        popts.center_focus      = center_focus;
+        popts.use_agc           = use_agc;
+        popts.use_gtcrn         = use_gtcrn;
+        popts.vad_threshold     = vad_threshold;
+        popts.min_silence_ms    = min_silence;
+        popts.min_speech_ms     = min_speech;
+        popts.soft_split_ms     = soft_split;
+        popts.max_speech_ms     = max_speech;
+        popts.adaptive_endpoint = adaptive_ep;
+        popts.lock_script       = lock_script;
+        return run_pipeline_bench(popts);
+    }
 
     std::cerr << "Usage:\n"
               << "  vrc_rtt_bench --mode asr --model <id> --input <wavs.json> [--gpu 0|1] [--threads N] [--beam 1|2] [--dynctx 0|1] [--lang auto|ja|...]\n"
               << "  vrc_rtt_bench --mode translate --model <id> --input <cases.json> [--provider local|google|opencode] [--gpu 0|1] [--ngl 99] [--threads N] [--lowlag 0|1] [--backcheck 0|1]\n"
               << "  vrc_rtt_bench --mode tts --model <id> --input <tts_cases.json> [--threads N] [--steps N] [--speed 1.0] [--sid 0]\n"
               << "  vrc_rtt_bench --mode vad --model <silero-vad-v6|ten-vad|gtcrn-denoiser> --input <wavs.json> [--threads N]\n"
-              << "  vrc_rtt_bench --mode concurrent --model <asr_id> --model2 <tts_id> --input <wav> [--threads N] [--threads2 N] [--steps N]\n";
+              << "  vrc_rtt_bench --mode concurrent --model <asr_id> --model2 <tts_id> --input <wav> [--threads N] [--threads2 N] [--steps N]\n"
+              << "  vrc_rtt_bench --mode pipeline --input <manifest.json|clip.wav> [--vad silero-vad-v6|ten-vad] [--model none|<asr_id>] [--gain 1.2] [--ns-level 0..3] [--gtcrn 0|1] [--vad-thresh 0.38] [--min-silence 580] [--adaptive 0|1]\n";
     return 1;
 }

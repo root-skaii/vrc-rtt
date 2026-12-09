@@ -98,7 +98,10 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
             const std::string_view vad_label = snap.ten_vad_loaded
                 ? "TEN VAD (16 ms)"
                 : (snap.silero_loaded ? "Silero VAD" : "Volume fallback");
-            const std::string_view dn_suffix = snap.gtcrn_loaded ? " · GTCRN On" : "";
+            std::string dn_suffix;
+            if (snap.dpdfnet_loaded)    { dn_suffix += " · DPDFNet 12dB"; }
+            if (snap.ced_tagger_loaded) { dn_suffix += " · CED Router"; }
+            if (snap.gtcrn_loaded)      { dn_suffix += " · GTCRN Mic"; }
 
             if (same_asr) {
                 ui.text_wrapped_colored(snap.mic_asr_loaded ? pal.success : pal.warning,
@@ -382,18 +385,25 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                 });
             }
             if (!optional_audio.empty() &&
-                ui.collapsing_header("Optional Neural Audio Upgrades (TEN VAD 16 ms & GTCRN Denoiser)")) {
+                ui.collapsing_header("Optional Neural Audio Upgrades (TEN VAD, DPDFNet 12 dB, CED Smart Router, GTCRN)")) {
                 if (!sherpa_rt_installed) {
                     auto cf = ui.with_font(fonts_.caption);
                     ui.text_wrapped_colored(pal.warning,
-                                            "Install Sherpa-ONNX Audio Runtime in Local Engine Runtimes below to activate TEN VAD or GTCRN.");
+                                            "Install Sherpa-ONNX Audio Runtime in Local Engine Runtimes below to activate TEN VAD, DPDFNet, CED Router, or GTCRN.");
                 }
                 for (std::size_t k = 0; k < optional_audio.size(); ++k) {
                     const std::size_t idx = optional_audio[k];
                     const auto&       e   = models_.catalog()[idx];
-                    const bool        act = (e.kind == core::ModelKind::audio_enhancer)
-                        ? (settings_.gtcrn_mic_denoiser && sherpa_rt_installed)
-                        : (e.id == settings_.active_vad_id && sherpa_rt_installed);
+                    bool              act = false;
+                    if (e.id == "dpdfnet-baseline") {
+                        act = settings_.peer_dpdfnet_enabled && sherpa_rt_installed;
+                    } else if (e.id == "ced-mini-tagger") {
+                        act = settings_.peer_ced_tagger_enabled && sherpa_rt_installed;
+                    } else if (e.kind == core::ModelKind::audio_enhancer) {
+                        act = settings_.gtcrn_mic_denoiser && sherpa_rt_installed;
+                    } else {
+                        act = (e.id == settings_.active_vad_id && sherpa_rt_installed);
+                    }
                     draw_model_row(idx, act, false, {}, false, k + 1 < optional_audio.size(), [&] {
                         if (!sherpa_rt_installed) {
                             ui.toast("Sherpa-ONNX Runtime Required",
@@ -401,7 +411,15 @@ void Shell::draw_models_view(Painter& p, const pipeline::PipelineSnapshot& snap)
                                      toast_kind::warning, 4.0f);
                             return;
                         }
-                        if (e.kind == core::ModelKind::audio_enhancer) {
+                        if (e.id == "dpdfnet-baseline") {
+                            settings_.peer_dpdfnet_enabled = !settings_.peer_dpdfnet_enabled;
+                            (void)settings_.save(core::paths::settings_file());
+                            coord_.reload_asr_models(false);
+                        } else if (e.id == "ced-mini-tagger") {
+                            settings_.peer_ced_tagger_enabled = !settings_.peer_ced_tagger_enabled;
+                            (void)settings_.save(core::paths::settings_file());
+                            coord_.reload_asr_models(false);
+                        } else if (e.kind == core::ModelKind::audio_enhancer) {
                             settings_.gtcrn_mic_denoiser = !settings_.gtcrn_mic_denoiser;
                             (void)settings_.save(core::paths::settings_file());
                             coord_.reload_asr_models(false);

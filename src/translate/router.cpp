@@ -8,6 +8,7 @@
 #include "translate/google_translator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
 
 namespace vrctt::translate {
@@ -71,6 +72,43 @@ std::string make_cache_key(const TranslationRequest& req,
                        settings.use_custom_prompt ? 1 : 0,
                        glossary_fingerprint(glossary),
                        folded);
+}
+
+// Ambiguous 1-2 word particles/fillers whose meaning shifts heavily with recent conversation context
+// (e.g. Russian "ну"/"всё", Japanese "でも"/"まあ"/"そう", Chinese "那个"/"就是"). Skipping cache when
+// live history exists lets the translator pick the context-accurate sense instead of repeating a frozen guess.
+bool is_context_dependent_short_filler(std::string_view trimmed)
+{
+    const std::string folded = core::fold_utf8_case_same_len(trimmed);
+    std::string       tok;
+    tok.reserve(folded.size());
+    for (std::size_t i = 0; i < folded.size();) {
+        const auto b = static_cast<unsigned char>(folded[i]);
+        if (b == '.' || b == ',' || b == '!' || b == '?' || b == ' ' || b == '-') {
+            ++i;
+            continue;
+        }
+        // Strip common CJK punctuation (。 、 ！ ？)
+        if (i + 2 < folded.size() && b == 0xe3u && static_cast<unsigned char>(folded[i + 1]) == 0x80u &&
+            (static_cast<unsigned char>(folded[i + 2]) == 0x81u || static_cast<unsigned char>(folded[i + 2]) == 0x82u)) {
+            i += 3;
+            continue;
+        }
+        if (i + 2 < folded.size() && b == 0xefu && static_cast<unsigned char>(folded[i + 1]) == 0xbcu &&
+            (static_cast<unsigned char>(folded[i + 2]) == 0x81u || static_cast<unsigned char>(folded[i + 2]) == 0x9fu)) {
+            i += 3;
+            continue;
+        }
+        tok.push_back(static_cast<char>(b));
+        ++i;
+    }
+    static constexpr std::array<std::string_view, 24> k_ambiguous = {
+        "ну", "всё", "все", "так", "тактак", "вот", "короче", "типа", "нуда",
+        "でも", "まあ", "なんか", "えっと", "あの", "ちょっと", "そう",
+        "那个", "就是", "然后", "好吧",
+        "well", "so", "like", "right",
+    };
+    return std::find(k_ambiguous.begin(), k_ambiguous.end(), tok) != k_ambiguous.end();
 }
 
 } // namespace
@@ -354,7 +392,8 @@ TranslationResult TranslationRouter::translate(
     const std::function<void(std::string_view txt)>& on_translation_ready)
 {
     const std::string_view trimmed = core::text::trim(req.source_text);
-    const bool             cacheable = settings.translation_cache_enabled && !trimmed.empty() &&
+    const bool             skip_ctx_filler = !req.history.empty() && is_context_dependent_short_filler(trimmed);
+    const bool             cacheable = settings.translation_cache_enabled && !trimmed.empty() && !skip_ctx_filler &&
                                        core::text::utf8_char_count(trimmed) <= ShortPhraseCache::k_max_utf8_len;
     std::string            cache_key;
     if (cacheable) {

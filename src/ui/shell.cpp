@@ -728,10 +728,14 @@ void Shell::frame(context& ui)
             std::string lbl = snap.ten_vad_loaded ? "VAD: TEN"
                             : snap.silero_loaded  ? "VAD: Silero"
                                                   : "VAD: Missing";
-            if (snap.gtcrn_loaded) { lbl += "+GTCRN"; }
+            if (snap.dpdfnet_loaded)    { lbl += "+DPDF"; }
+            else if (snap.gtcrn_loaded) { lbl += "+GTCRN"; }
+            if (snap.ced_tagger_loaded) { lbl += "+CED"; }
             color dc = snap.silero_loaded ? pal.success : pal.warning;
-            std::string tip = std::format("Voice Activity Detection: {}\nGTCRN Denoiser: {}\nClick to open Models",
+            std::string tip = std::format("Voice Activity Detection: {}\nDPDFNet 12 dB (Peer): {} · CED Smart Router: {}\nGTCRN (Mic): {}\nClick to open Models",
                                           snap.ten_vad_loaded ? "TEN VAD (16ms)" : (snap.silero_loaded ? "Silero VAD v6" : "Not installed"),
+                                          snap.dpdfnet_loaded ? "Active" : "Off",
+                                          snap.ced_tagger_loaded ? "Active" : "Off",
                                           snap.gtcrn_loaded ? "Active" : "Off");
             chips.push_back({"##sb_vad", std::move(lbl), std::move(tip), dc, NavTab::models, -1});
         }
@@ -814,6 +818,29 @@ void Shell::frame(context& ui)
             });
         }
 
+        // Local Audio Flight Recorder live indicator (only shown when explicitly active)
+        if (snap.recorder.session_active || snap.recorder.ring_enabled) {
+            std::string lbl;
+            color       dc = pal.accent;
+            if (snap.recorder.session_active) {
+                const int sec = static_cast<int>(snap.recorder.session_elapsed_sec);
+                lbl = std::format("REC {:02d}:{:02d}", sec / 60, sec % 60);
+                dc  = pal.danger;
+            } else {
+                lbl = std::format("Ring {:.0f}s", snap.recorder.peer_ring_sec);
+                dc  = pal.accent;
+            }
+            const std::string tip = std::format(
+                "Local Audio Flight Recorder (100% local)\nSession: {}\nRing Buffer: {:.1f}s peer{}\nDisk: {:.1f} MB ({} clips, {} sessions)\nClick to open Audio Recorder",
+                snap.recorder.session_active ? "Recording" : "Off",
+                snap.recorder.peer_ring_sec,
+                snap.recorder.include_mic ? std::format(" · {:.1f}s mic", snap.recorder.mic_ring_sec) : "",
+                snap.recorder.disk_used_mb,
+                snap.recorder.incidents_count,
+                snap.recorder.sessions_count);
+            chips.push_back({"##sb_rec", std::move(lbl), std::move(tip), dc, NavTab::diagnostics, 1});
+        }
+
         // Pre-measure visible chips so the whole row is horizontally and vertically centered in the bar
         constexpr float         chip_gap = 8.0f;
         const float             avail_w  = std::max(0.0f, status_rect.width() - 16.0f);
@@ -857,9 +884,32 @@ void Shell::frame(context& ui)
                         c.label, ir.hovered ? pal.text : pal.text_dim, fonts_.caption);
             if (ir.pressed) {
                 tab_ = c.target_tab;
-                if (c.target_subtab >= 0) { settings_subtab_ = c.target_subtab; }
+                if (c.target_subtab >= 0) {
+                    if (c.target_tab == NavTab::diagnostics) { diag_subtab_ = c.target_subtab; }
+                    else { settings_subtab_ = c.target_subtab; }
+                }
             }
             cur_x += cw + chip_gap;
+        }
+    }
+
+    if (coord_.take_recorder_hotkey_toast()) {
+        ui.toast("Saved Incident Clip",
+                 "Raw audio + VAD telemetry saved locally in recordings/incidents",
+                 toast_kind::success, 3.0f);
+    }
+
+    if (pending_delete_recordings_) {
+        const int ans = ui.dialog(
+            "Delete All Recordings",
+            "Permanently delete all local incident clips and continuous session recordings from disk?",
+            {"Delete All", "Cancel"});
+        if (ans == 1) {
+            coord_.delete_all_recordings();
+            ui.toast("Recordings Deleted", "All local audio recordings were removed", toast_kind::info, 3.0f);
+            pending_delete_recordings_ = false;
+        } else if (ans == 2) {
+            pending_delete_recordings_ = false;
         }
     }
 

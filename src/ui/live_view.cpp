@@ -675,6 +675,25 @@ void Shell::draw_live_view(Painter& p, const pipeline::PipelineSnapshot& snap, c
                     coord_.clear_history();
                     feed_settle_frames_ = 2;
                 }
+
+                if (settings_.recorder_ring_enabled) {
+                    if (ui.button("Save Clip", button_variant::outline)) {
+                        if (coord_.save_recorder_incident_clip({})) {
+                            ui.toast("Saved Incident Clip",
+                                     "Last raw audio + VAD telemetry saved locally",
+                                     toast_kind::success, 2.8f);
+                        } else {
+                            ui.toast("No Audio Buffered Yet",
+                                     "Wait a moment for VRChat audio to enter the ring buffer",
+                                     toast_kind::warning, 2.8f);
+                        }
+                    }
+                    if (ui.item_hovered()) {
+                        ui.tooltip(std::format("Save last {}s of raw local audio + diagnostics ({})",
+                                               settings_.recorder_ring_seconds,
+                                               chord_to_string(settings_.recorder_clip_chord)));
+                    }
+                }
             }
 
             const float content_h = ui.item_rect().max.y - start_y;

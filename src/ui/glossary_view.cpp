@@ -465,6 +465,23 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                     if (ui.segmented("##peer_ns", {"Off", "HPF 85Hz", "Standard", "Strong"}, settings_.peer_noise_suppression)) {
                         commit_peer = true;
                     }
+                    if (ui.toggle("Auto-Boost Quiet VRChat Voices (noise-floor-aware AGC)", settings_.peer_auto_gain)) {
+                        commit_peer = true;
+                    }
+                    {
+                        auto cf = ui.with_font(fonts_.caption);
+                        ui.text_dim("VRChat 3D Stereo Center-Focus (crowded lobbies  focuses on the avatar you face)");
+                    }
+                    ui.set_next_item_width(std::min(300.0f, ui.content_width()));
+                    if (ui.segmented("##peer_cf", {"Off", "Gentle", "Focused"}, settings_.peer_center_focus)) {
+                        commit_peer = true;
+                    }
+                    if (settings_.peer_ced_tagger_enabled) {
+                        if (ui.toggle("Skip pure non-speech soundpad / instrumental bursts (keeps singing)",
+                                      settings_.peer_skip_pure_sfx)) {
+                            commit_peer = true;
+                        }
+                    }
                     if (ui.toggle("Auto-detect incoming VRChat language (multilingual lobbies; skips own language)",
                                   settings_.peer_auto_detect_lang)) {
                         commit_peer = true;

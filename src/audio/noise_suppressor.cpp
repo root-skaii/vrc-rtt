@@ -254,4 +254,213 @@ void NoiseSuppressor::process_fft_frame(std::vector<float>& out)
     }
 }
 
+namespace {
+
+struct Fft512Tables {
+    static constexpr std::size_t N = StereoCenterFocus::k_fft_size;
+    std::array<std::uint16_t, N>    bit_rev{};
+    std::array<float, N / 2>        cos_fwd{};
+    std::array<float, N / 2>        sin_fwd{};
+
+    Fft512Tables() noexcept
+    {
+        for (std::size_t i = 0, j = 0; i < N; ++i) {
+            bit_rev[i] = static_cast<std::uint16_t>(j);
+            std::size_t bit = N >> 1;
+            for (; j & bit; bit >>= 1) { j ^= bit; }
+            j ^= bit;
+        }
+        for (std::size_t k = 0; k < N / 2; ++k) {
+            const float angle = (-2.0f * std::numbers::pi_v<float>) * static_cast<float>(k) / static_cast<float>(N);
+            cos_fwd[k]        = std::cos(angle);
+            sin_fwd[k]        = std::sin(angle);
+        }
+    }
+};
+
+const Fft512Tables& fft512_tables() noexcept
+{
+    static const Fft512Tables tbl;
+    return tbl;
+}
+
+void fft_512(std::array<float, StereoCenterFocus::k_fft_size>& re,
+             std::array<float, StereoCenterFocus::k_fft_size>& im,
+             bool inverse) noexcept
+{
+    constexpr std::size_t N   = StereoCenterFocus::k_fft_size;
+    const auto&           tbl = fft512_tables();
+
+    for (std::size_t i = 1; i < N; ++i) {
+        const std::size_t j = tbl.bit_rev[i];
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+
+    const float sin_sign = inverse ? -1.0f : 1.0f;
+    for (std::size_t len = 2; len <= N; len <<= 1) {
+        const std::size_t half = len >> 1;
+        const std::size_t step = N / len;
+        for (std::size_t i = 0; i < N; i += len) {
+            for (std::size_t j = 0; j < half; ++j) {
+                const std::size_t tw = j * step;
+                const float       wr = tbl.cos_fwd[tw];
+                const float       wi = tbl.sin_fwd[tw] * sin_sign;
+                const std::size_t u  = i + j;
+                const std::size_t v  = u + half;
+                const float       vr = re[v] * wr - im[v] * wi;
+                const float       vi = re[v] * wi + im[v] * wr;
+                re[v] = re[u] - vr;
+                im[v] = im[u] - vi;
+                re[u] += vr;
+                im[u] += vi;
+            }
+        }
+    }
+
+    if (inverse) {
+        constexpr float inv_n = 1.0f / static_cast<float>(N);
+        for (std::size_t i = 0; i < N; ++i) {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+} // namespace
+
+StereoCenterFocus::StereoCenterFocus() noexcept
+{
+    for (std::size_t i = 0; i < k_fft_size; ++i) {
+        const float hann = 0.5f * (1.0f - std::cos(2.0f * std::numbers::pi_v<float> * static_cast<float>(i) /
+                                                   static_cast<float>(k_fft_size)));
+        window_[i] = std::sqrt(std::max(0.0f, hann));
+    }
+    reset();
+}
+
+void StereoCenterFocus::set_level(int level) noexcept
+{
+    const int clamped = std::clamp(level, 0, 2);
+    if (level_ != clamped) {
+        level_ = clamped;
+        reset();
+    }
+}
+
+void StereoCenterFocus::reset() noexcept
+{
+    mid_buf_.fill(0.0f);
+    side_buf_.fill(0.0f);
+    in_fill_ = k_hop_size;
+    ola_tail_.fill(0.0f);
+    prev_gain_.fill(1.0f);
+}
+
+void StereoCenterFocus::process_stereo_to_mono(std::span<const float> interleaved,
+                                               int                    channels,
+                                               float                  gain,
+                                               std::vector<float>&    mono_out)
+{
+    mono_out.clear();
+    if (interleaved.empty() || channels <= 0) { return; }
+
+    const std::size_t ch_u   = static_cast<std::size_t>(channels);
+    const std::size_t frames = interleaved.size() / ch_u;
+    if (frames == 0) { return; }
+
+    if (level_ <= 0 || channels < 2) {
+        mono_out.resize(frames);
+        const float inv_ch = 1.0f / static_cast<float>(channels);
+        for (std::size_t f = 0; f < frames; ++f) {
+            float sum = 0.0f;
+            for (std::size_t c = 0; c < ch_u; ++c) {
+                const float v = interleaved[f * ch_u + c];
+                sum += std::isfinite(v) ? v : 0.0f;
+            }
+            mono_out[f] = std::clamp(sum * inv_ch * gain, -1.0f, 1.0f);
+        }
+        return;
+    }
+
+    mono_out.reserve(frames + k_hop_size);
+    for (std::size_t f = 0; f < frames; ++f) {
+        const float raw_l = interleaved[f * ch_u];
+        const float raw_r = interleaved[f * ch_u + 1u];
+        const float l     = std::isfinite(raw_l) ? raw_l : 0.0f;
+        const float r     = std::isfinite(raw_r) ? raw_r : 0.0f;
+
+        mid_buf_[in_fill_]  = 0.5f * (l + r);
+        side_buf_[in_fill_] = 0.5f * (l - r);
+        ++in_fill_;
+
+        if (in_fill_ == k_fft_size) {
+            process_fft_frame(gain, mono_out);
+            std::copy(mid_buf_.begin() + static_cast<std::ptrdiff_t>(k_hop_size), mid_buf_.end(), mid_buf_.begin());
+            std::copy(side_buf_.begin() + static_cast<std::ptrdiff_t>(k_hop_size), side_buf_.end(), side_buf_.begin());
+            in_fill_ = k_hop_size;
+        }
+    }
+}
+
+void StereoCenterFocus::process_fft_frame(float gain, std::vector<float>& mono_out)
+{
+    std::array<float, k_fft_size> m_re{};
+    std::array<float, k_fft_size> m_im{};
+    std::array<float, k_fft_size> s_re{};
+    std::array<float, k_fft_size> s_im{};
+
+    for (std::size_t i = 0; i < k_fft_size; ++i) {
+        m_re[i] = mid_buf_[i] * window_[i];
+        s_re[i] = side_buf_[i] * window_[i];
+    }
+
+    fft_512(m_re, m_im, false);
+    fft_512(s_re, s_im, false);
+
+    // Gentle: moderate ~10 dB off-axis suppression; Focused: tight ~16 dB forward cone.
+    const bool  focused    = (level_ >= 2);
+    const float side_beta  = focused ? 4.2f : 2.2f;
+    const float gain_floor = focused ? 0.16f : 0.30f;
+
+    std::array<float, k_bins> raw_g{};
+    for (std::size_t k = 0; k < k_bins; ++k) {
+        const float m2 = m_re[k] * m_re[k] + m_im[k] * m_im[k];
+        const float s2 = s_re[k] * s_re[k] + s_im[k] * s_im[k];
+        // Center coherence mask: 1.0 when L == R (s2 == 0), drops sharply as Side energy grows.
+        const float ratio = m2 / (m2 + side_beta * s2 + 1e-10f);
+        float       g     = focused ? (ratio * ratio) : std::pow(ratio, 1.35f);
+        g                 = std::clamp(g, gain_floor, 1.0f);
+        // Temporal smoothing (fast attack on centered voices, smooth release)
+        const float alpha = (g > prev_gain_[k]) ? 0.50f : 0.28f;
+        const float sm    = prev_gain_[k] + alpha * (g - prev_gain_[k]);
+        prev_gain_[k]     = sm;
+        raw_g[k]          = sm;
+    }
+
+    // Light 3-bin spectral smoothing to prevent watery musical artifacts
+    for (std::size_t k = 1; k + 1 < k_bins; ++k) {
+        const float gs = 0.20f * raw_g[k - 1] + 0.60f * raw_g[k] + 0.20f * raw_g[k + 1];
+        m_re[k] *= gs;
+        m_im[k] *= gs;
+        const std::size_t mk = k_fft_size - k;
+        m_re[mk] *= gs;
+        m_im[mk] *= gs;
+    }
+    m_re[0] *= raw_g[0];
+    m_im[0] *= raw_g[0];
+    m_re[k_fft_size / 2] *= raw_g[k_fft_size / 2];
+    m_im[k_fft_size / 2] *= raw_g[k_fft_size / 2];
+
+    fft_512(m_re, m_im, true);
+
+    for (std::size_t i = 0; i < k_hop_size; ++i) {
+        const float s = (ola_tail_[i] + m_re[i] * window_[i]) * gain;
+        mono_out.push_back(std::clamp(s, -1.0f, 1.0f));
+        ola_tail_[i] = m_re[i + k_hop_size] * window_[i + k_hop_size];
+    }
+}
+
 } // namespace vrctt::audio

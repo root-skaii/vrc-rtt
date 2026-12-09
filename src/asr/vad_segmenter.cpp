@@ -213,7 +213,7 @@ void VadSegmenter::finalize_utterance(bool valley_split)
     }
 
     if (!utterance_.empty()) {
-        audio::normalize_utterance(utterance_, 0.11f, 6.0f);
+        audio::normalize_utterance(utterance_, 0.11f, 10.0f);
         // Pad 120 ms of leading silence and 200 ms of trailing silence so Whisper / Qwen3-ASR's mel STFT
         // never clips the first consonant right after unmuting or the final syllable right before muting.
         constexpr std::size_t k_lead_pad  = static_cast<std::size_t>(k_sample_rate * 12 / 100);

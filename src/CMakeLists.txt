@@ -28,6 +28,7 @@ set(VRCRTT_CORE_SOURCES
     core/sysinfo.cpp
     core/text.cpp
     core/vr_overlay_logic.cpp
+    audio/flight_recorder.cpp
     audio/noise_suppressor.cpp
     audio/resampler.cpp
     audio/sherpa_tts_engine.cpp

@@ -124,7 +124,8 @@ void lint_shell_layouts()
         {"Live", vrctt::ui::NavTab::live, 0},
         {"Providers", vrctt::ui::NavTab::providers, 0},
         {"Models", vrctt::ui::NavTab::models, 0},
-        {"Diagnostics", vrctt::ui::NavTab::diagnostics, 0},
+        {"Diagnostics/Telemetry", vrctt::ui::NavTab::diagnostics, 0},
+        {"Diagnostics/Recorder", vrctt::ui::NavTab::diagnostics, 1},
         {"Settings/Audio", vrctt::ui::NavTab::settings, 0},
         {"Settings/Translation", vrctt::ui::NavTab::settings, 1},
         {"Settings/Glossary", vrctt::ui::NavTab::settings, 2},
@@ -139,7 +140,11 @@ void lint_shell_layouts()
     for (const strata::vec2 sz : sizes) {
         for (const auto& sc : scenarios) {
             shell.set_tab(sc.tab);
-            shell.set_settings_subtab(sc.subtab);
+            if (sc.tab == vrctt::ui::NavTab::diagnostics) {
+                shell.set_diag_subtab(sc.subtab);
+            } else {
+                shell.set_settings_subtab(sc.subtab);
+            }
             diags.clear();
 
             // Pump 4 frames so card/row/hstack/footer height caches converge

@@ -3,6 +3,7 @@
 #include "asr/sherpa_engine.hpp"
 #include "asr/vad_segmenter.hpp"
 #include "asr/whisper_engine.hpp"
+#include "audio/flight_recorder.hpp"
 #include "audio/noise_suppressor.hpp"
 #include "audio/resampler.hpp"
 #include "audio/tts_engine.hpp"
@@ -14,6 +15,7 @@
 #include "core/json.hpp"
 #include "core/languages.hpp"
 #include "core/models.hpp"
+#include "core/paths.hpp"
 #include "core/settings.hpp"
 #include "core/sysinfo.hpp"
 #include "core/text.hpp"
@@ -451,15 +453,12 @@ void test_env_mask_and_models()
     vrctt::core::ModelManager mm;
     CHECK(mm.find("kotoba-whisper-v2.0-q5_0") == nullptr);
     CHECK(mm.find("kotoba-whisper-v2.0-f16") == nullptr);
-    CHECK(mm.find("whisper-turbo-ru-q8_0") != nullptr);
-    CHECK(mm.find("whisper-turbo-ru-q8_0")->supports_language("ru"));
-    CHECK(!mm.find("whisper-turbo-ru-q8_0")->supports_language("ja"));
-    CHECK(mm.find("whisper-large-v3-ru-q5_0") != nullptr);
-    CHECK(mm.find("whisper-large-v3-ru-q5_0")->supports_language("ru"));
-    CHECK(mm.find("sherpa-moonshine-ko") != nullptr);
-    CHECK(mm.find("sherpa-moonshine-ko")->supports_language("ko"));
-    CHECK(mm.find("sherpa-moonshine-zh") != nullptr);
-    CHECK(mm.find("sherpa-moonshine-zh")->supports_language("zh"));
+    CHECK(mm.find("sherpa-gigaam-v4-ru-en") != nullptr);
+    CHECK(mm.find("sherpa-gigaam-v4-ru-en")->supports_language("ru"));
+    CHECK(!mm.find("sherpa-gigaam-v4-ru-en")->supports_language("ja"));
+    CHECK(mm.find("sherpa-sensevoice-int8") != nullptr);
+    CHECK(mm.find("sherpa-sensevoice-int8")->supports_language("ko"));
+    CHECK(mm.find("sherpa-sensevoice-int8")->supports_language("zh"));
     CHECK(mm.find("qwen3-asr-0.6b-q8") != nullptr);
     CHECK(mm.find("qwen3-asr-0.6b-q8")->supports_language("ja"));
     CHECK(mm.find("qwen3-asr-0.6b-q8")->supports_language("ru"));
@@ -507,7 +506,6 @@ void test_env_mask_and_models()
     CHECK(mm.find("parakeet-tdt-0.6b-v3-q4") != nullptr);
     CHECK(mm.find("hymt3-1.8b-q4") != nullptr);
     CHECK(mm.find("hymt3-7b-q4") != nullptr);
-    CHECK(mm.find("tiny-aya-global-q4") != nullptr);
     CHECK(mm.find("gemma-4-e2b-it-q4") != nullptr);
 
     // Multi-language SessionStore markdown export
@@ -539,7 +537,6 @@ void test_env_mask_and_models()
     CHECK(split_s.effective_peer_asr_id() == "kotoba-whisper-v2.0-q5_0");
     CHECK(!mm.extra_path_for_id("qwen3-asr-0.6b-q8").empty());
     CHECK(!mm.extra_path_for_id("qwen3-asr-1.7b-q8").empty());
-    CHECK(mm.find("whisper-large-v3-f16") != nullptr);
     CHECK(mm.find("whisper-large-v3-q5_0") != nullptr);
     CHECK(mm.find("whisper-large-v3-turbo-q8_0") != nullptr);
 
@@ -553,7 +550,6 @@ void test_env_mask_and_models()
     CHECK(mm.find("silero-vad-v6") != nullptr);
     CHECK(mm.find("plamo-3-translate-0.8b-q4") != nullptr);
     CHECK(mm.find("plamo-3-translate-2b-q4") != nullptr);
-    CHECK(mm.find("plamo-3-translate-8b-q4") != nullptr);
     CHECK(mm.find("hymt3-1.8b-q4") != nullptr);
     CHECK(mm.find("gemma-4-e2b-it-q4") != nullptr);
     CHECK(mm.find("qwen3.5-4b-q4") != nullptr);
@@ -562,7 +558,28 @@ void test_env_mask_and_models()
     // Removed bad / broken / superseded models must never reappear in the catalog.
     CHECK(mm.find("whisper-tiny-q5_1") == nullptr);
     CHECK(mm.find("whisper-base-q5_1") == nullptr);
+    CHECK(mm.find("whisper-medium-en-q5_0") == nullptr);
+    CHECK(mm.find("whisper-small-en-q5_1") == nullptr);
+    CHECK(mm.find("whisper-turbo-de-q5_0") == nullptr);
+    CHECK(mm.find("whisper-turbo-ru-q8_0") == nullptr);
+    CHECK(mm.find("whisper-large-v3-ru-q5_0") == nullptr);
+    CHECK(mm.find("whisper-large-v3-f16") == nullptr);
+    CHECK(mm.find("whisper-large-v3-turbo-f16") == nullptr);
+    CHECK(mm.find("whisper-medium-q8_0") == nullptr);
+    CHECK(mm.find("whisper-medium-q5_0") == nullptr);
+    CHECK(mm.find("sherpa-parakeet-ja-int8") == nullptr);
+    CHECK(mm.find("sherpa-moonshine-ja") == nullptr);
+    CHECK(mm.find("sherpa-moonshine-ko") == nullptr);
+    CHECK(mm.find("sherpa-moonshine-zh") == nullptr);
+    CHECK(mm.find("sherpa-moonshine-en") == nullptr);
     CHECK(mm.find("sherpa-gigaam-v3-ru") == nullptr);
+    CHECK(mm.find("plamo-3-translate-8b-q4") == nullptr);
+    CHECK(mm.find("hymt3-1.8b-q8") == nullptr);
+    CHECK(mm.find("hymt3-30b-a3b-q4") == nullptr);
+    CHECK(mm.find("tiny-aya-global-q4") == nullptr);
+    CHECK(mm.find("qwen3.5-0.8b-q4") == nullptr);
+    CHECK(mm.find("qwen3.5-2b-q4") == nullptr);
+    CHECK(mm.find("qwen3.5-9b-q4") == nullptr);
     CHECK(mm.find("translategemma-4b-q4") == nullptr);
     CHECK(mm.find("translategemma-12b-q4") == nullptr);
     CHECK(mm.find("seed-x-ppo-7b-q4") == nullptr);
@@ -1011,13 +1028,13 @@ void test_providers_and_presets()
             if (e.kind == core::ModelKind::whisper_asr) { ++s2t_cnt; }
             if (e.kind == core::ModelKind::local_llm_gguf) { ++llm_cnt; }
         }
-        CHECK(s2t_cnt >= 18);
-        CHECK(llm_cnt >= 14);
+        CHECK(s2t_cnt >= 10);
+        CHECK(llm_cnt >= 7);
         CHECK(mm.find("qwen3.5-4b-q4") != nullptr);
         CHECK(mm.find("gemma-4-e4b-it-q4") != nullptr);
         CHECK(mm.find("hymt3-7b-q4") != nullptr);
-        CHECK(mm.find("whisper-medium-en-q5_0") != nullptr);
-        CHECK(mm.find("whisper-turbo-de-q5_0") != nullptr);
+        CHECK(mm.find("dpdfnet-baseline") != nullptr);
+        CHECK(mm.find("ced-mini-tagger") != nullptr);
     }
 }
 
@@ -1601,7 +1618,9 @@ void test_noise_oscquery_tts_and_profiles()
         CHECK(core::resolve_asr_model_for_language(cat, "ja", "parakeet-tdt-0.6b-v3-q8", "", none_installed) ==
               "whisper-large-v3-turbo-q8_0");
         CHECK(core::resolve_asr_model_for_language(cat, "ru", "whisper-large-v3-ru-q5_0", "", none_installed) ==
-              "whisper-large-v3-ru-q5_0");
+              "parakeet-tdt-0.6b-v3-q8");
+        CHECK(core::resolve_asr_model_for_language(cat, "ru", "sherpa-gigaam-v4-ru-en", "", none_installed) ==
+              "sherpa-gigaam-v4-ru-en");
     }
 }
 
@@ -2003,8 +2022,6 @@ void test_perf_optimizations_and_human_speech()
         // Phase 2 & 3 catalog presence & metadata checks
         core::ModelManager mm;
         CHECK(mm.find("gemma-4-e4b-it-q4") != nullptr);
-        CHECK(mm.find("hymt3-30b-a3b-q4") != nullptr);
-        CHECK(mm.find("qwen3.5-0.8b-q4") != nullptr);
         CHECK(mm.find("llama-runtime-cuda13") != nullptr);
         CHECK(mm.find("sherpa-runtime") != nullptr);
         CHECK(!core::ModelManager::is_tts_enabled_sherpa_path(""));
@@ -2013,15 +2030,15 @@ void test_perf_optimizations_and_human_speech()
         CHECK(core::ModelManager::is_tts_enabled_sherpa_path(
             "C:\\models\\sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-lib\\lib\\sherpa-onnx-c-api.dll"));
         CHECK(mm.find("ten-vad") != nullptr);
+        CHECK(mm.find("dpdfnet-baseline") != nullptr);
+        CHECK(mm.find("ced-mini-tagger") != nullptr);
         CHECK(mm.find("gtcrn-denoiser") != nullptr);
         CHECK(mm.find("sherpa-gigaam-v4-ru-en") != nullptr &&
               mm.find("sherpa-gigaam-v4-ru-en")->supports_language("ru") &&
               mm.find("sherpa-gigaam-v4-ru-en")->supports_language("en"));
         CHECK(asr::classify_sherpa_asr_id("sherpa-gigaam-v4-ru-en") == asr::SherpaAsrKind::gigaam);
-        CHECK(mm.find("sherpa-parakeet-ja-int8") != nullptr && mm.find("sherpa-parakeet-ja-int8")->supports_language("ja"));
         CHECK(mm.find("sherpa-sensevoice-int8") != nullptr && mm.find("sherpa-sensevoice-int8")->supports_language("ja") &&
               mm.find("sherpa-sensevoice-int8")->supports_language("ko"));
-        CHECK(mm.find("sherpa-moonshine-ja") != nullptr && mm.find("sherpa-moonshine-en") != nullptr);
 
         // Standalone "виар" -> "VR" while "виарчат" -> "VRChat" (never over-expanding VR into VRChat)
         {
@@ -2285,6 +2302,279 @@ void test_vr_overlay_logic()
 
 } // namespace
 
+void test_flight_recorder()
+{
+    using namespace vrctt;
+
+    // 1. Stereo correlation sanity checks (identical = +1, inverted = -1, orthogonal = 0)
+    {
+        std::vector<float> identical;
+        std::vector<float> inverted;
+        std::vector<float> ortho;
+        for (int i = 0; i < 480; ++i) {
+            const float s = std::sin(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 48000.0f);
+            const float c = std::cos(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 48000.0f);
+            identical.push_back(s);
+            identical.push_back(s);
+            inverted.push_back(s);
+            inverted.push_back(-s);
+            ortho.push_back(s);
+            ortho.push_back(c);
+        }
+        CHECK(audio::compute_stereo_correlation(identical, 2) > 0.99f);
+        CHECK(audio::compute_stereo_correlation(inverted, 2) < -0.99f);
+        CHECK(std::abs(audio::compute_stereo_correlation(ortho, 2)) < 0.05f);
+        CHECK(audio::compute_stereo_correlation(identical, 1) == 1.0f);
+    }
+
+    std::error_code ec;
+    const auto tmp_root = std::filesystem::temp_directory_path(ec) / "vrc_rtt_flight_recorder_test";
+    std::filesystem::remove_all(tmp_root, ec);
+    const std::string root_utf8 = core::text::narrow(tmp_root.wstring());
+
+    // 2. IEEE Float32 WAV writer preserves ultra-quiet (-50 dBFS) signal cleanly
+    {
+        const std::string wav_path = core::paths::join(root_utf8, "quiet_f32.wav");
+        std::vector<float> quiet_stereo(960 * 2, 0.0f);
+        for (std::size_t i = 0; i < 960; ++i) {
+            quiet_stereo[i * 2]     = 0.003f; // ~ -50 dBFS
+            quiet_stereo[i * 2 + 1] = -0.0015f;
+        }
+        CHECK(audio::write_wav_float32(wav_path, quiet_stereo, 48000, 2));
+        std::ifstream is(std::filesystem::path{core::text::widen(wav_path)}, std::ios::binary);
+        CHECK(static_cast<bool>(is));
+        char hdr[58]{};
+        is.read(hdr, sizeof(hdr));
+        CHECK(std::string_view(hdr, 4) == "RIFF");
+        CHECK(std::string_view(hdr + 8, 4) == "WAVE");
+        CHECK(std::string_view(hdr + 12, 4) == "fmt ");
+        const std::uint16_t fmt_tag = static_cast<std::uint16_t>(
+            static_cast<unsigned char>(hdr[20]) | (static_cast<unsigned char>(hdr[21]) << 8));
+        CHECK(fmt_tag == 3u); // WAVE_FORMAT_IEEE_FLOAT
+        CHECK(std::string_view(hdr + 38, 4) == "fact");
+        CHECK(std::string_view(hdr + 50, 4) == "data");
+        float sample0 = 0.0f;
+        float sample1 = 0.0f;
+        is.read(reinterpret_cast<char*>(&sample0), 4);
+        is.read(reinterpret_cast<char*>(&sample1), 4);
+        CHECK(std::abs(sample0 - 0.003f) < 1e-6f);
+        CHECK(std::abs(sample1 + 0.0015f) < 1e-6f);
+    }
+
+    // 3. Mode A (Ring Buffer + Muted Mic Privacy + Incident Clip + Tagging) & Mode B (Continuous Session)
+    {
+        audio::FlightRecorder rec;
+        audio::FlightRecorderConfig cfg{};
+        cfg.root_dir          = root_utf8;
+        cfg.ring_enabled      = true;
+        cfg.ring_seconds      = 15;
+        cfg.include_mic       = true;
+        cfg.session_quality   = audio::RecorderSessionQuality::compact_16k_mono;
+        cfg.max_disk_mb       = 512;
+        cfg.session_chunk_sec = 60;
+        rec.configure(cfg);
+
+        CHECK(rec.active_peer_tap());
+        CHECK(rec.active_mic_tap());
+
+        // Push 1 second of 48 kHz stereo peer audio + 1 second of MUTED mic audio (must be zeroed!)
+        std::vector<float> peer_blk(4800 * 2, 0.12f);
+        std::vector<float> mic_blk(4800, 0.75f);
+        for (int i = 0; i < 10; ++i) {
+            rec.push_raw_peer(peer_blk, 48000, 2);
+            rec.push_raw_mic(mic_blk, 48000, 1, /*muted=*/true);
+            rec.record_vad_frame(false, 0.12f, 0.85f, true);
+        }
+        rec.record_event({0, "asr_final", "peer", "こんにちは", {}, "ja", 120.0});
+        rec.record_event({0, "translation", "peer", "こんにちは", "Привет", "HY-MT3", 210.0});
+
+        core::Json snap = core::Json::object();
+        snap.set("peer_vad_threshold", 0.38);
+        CHECK(rec.save_incident_clip("Quiet Test", snap));
+        rec.wait_idle_for_tests();
+
+        const auto st1 = rec.status();
+        CHECK(st1.incidents_count == 1);
+        CHECK(!st1.last_clip_dir.empty());
+        CHECK(st1.last_clip_tag == "quiet_test");
+
+        const auto clip_dir = std::filesystem::path{core::text::widen(st1.last_clip_dir)};
+        const auto peer_wav = clip_dir / "peer_raw_48000Hz_2ch_f32.wav";
+        const auto mic_wav  = clip_dir / "mic_raw_48000Hz_1ch_f32.wav";
+        const auto snap_js  = clip_dir / "snapshot.json";
+        CHECK(std::filesystem::is_regular_file(peer_wav, ec));
+        CHECK(std::filesystem::is_regular_file(mic_wav, ec));
+        CHECK(std::filesystem::is_regular_file(snap_js, ec));
+
+        // Verify muted mic WAV contains strictly zeros (privacy guarantee!)
+        {
+            std::ifstream mis(mic_wav, std::ios::binary);
+            mis.seekg(58, std::ios::beg);
+            float max_abs = 0.0f;
+            float v       = 0.0f;
+            while (mis.read(reinterpret_cast<char*>(&v), 4)) {
+                max_abs = std::max(max_abs, std::abs(v));
+            }
+            CHECK(max_abs == 0.0f);
+        }
+
+        // Retag latest incident clip and verify JSON update
+        CHECK(rec.tag_last_incident("speech_over_music"));
+        rec.wait_idle_for_tests();
+        CHECK(rec.status().last_clip_tag == "speech_over_music");
+        {
+            std::ifstream sis(snap_js, std::ios::binary);
+            std::string   raw((std::istreambuf_iterator<char>(sis)), std::istreambuf_iterator<char>());
+            const auto    parsed = core::Json::parse(raw);
+            CHECK(parsed.has_value());
+            CHECK(parsed->find("tag") != nullptr && parsed->find("tag")->as_string() == "speech_over_music");
+            CHECK(parsed->find("events") != nullptr && parsed->find("events")->as_array()->size() == 2);
+        }
+
+        // Mode B: Continuous session recording
+        CHECK(rec.start_session(snap));
+        for (int i = 0; i < 4; ++i) {
+            rec.push_raw_peer(peer_blk, 48000, 2);
+            rec.push_raw_mic(mic_blk, 48000, 1, /*muted=*/false);
+        }
+        rec.record_event({0, "asr_filtered", "peer", "[Music]", {}, "hallucination_blocklist", 95.0});
+        rec.stop_session();
+        rec.wait_idle_for_tests();
+
+        const auto st2 = rec.status();
+        CHECK(!st2.session_active);
+        CHECK(st2.sessions_count == 1);
+        CHECK(st2.disk_used_mb > 0.0);
+
+        // Verify session WAV + events.jsonl exist
+        bool found_peer_part = false;
+        bool found_events    = false;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp_root / "sessions", ec)) {
+            const std::string fn = core::text::narrow(entry.path().filename().wstring());
+            if (fn == "peer_part001.wav") { found_peer_part = true; }
+            if (fn == "events.jsonl") { found_events = true; }
+        }
+        CHECK(found_peer_part);
+        CHECK(found_events);
+
+        // Privacy purge removes both incidents and sessions
+        rec.delete_all_recordings_async();
+        rec.wait_idle_for_tests();
+        const auto st3 = rec.status();
+        CHECK(st3.incidents_count == 0);
+        CHECK(st3.sessions_count == 0);
+        CHECK(st3.last_clip_dir.empty());
+    }
+
+    // 4. Settings INI persistence round-trip for Flight Recorder fields
+    {
+        const std::string ini_path = core::paths::join(root_utf8, "rec_settings.ini");
+        core::Settings s_out;
+        s_out.recorder_ring_enabled        = true;
+        s_out.recorder_ring_seconds        = 60;
+        s_out.recorder_include_mic         = true;
+        s_out.recorder_clip_hotkey_enabled = false;
+        s_out.recorder_clip_chord          = {strata::key::f8, true, false, true};
+        s_out.recorder_session_quality     = 1;
+        s_out.recorder_max_disk_mb         = 4096;
+        CHECK(s_out.save(ini_path));
+
+        core::Settings s_in;
+        CHECK(s_in.load(ini_path));
+        CHECK(s_in.recorder_ring_enabled == true);
+        CHECK(s_in.recorder_ring_seconds == 60);
+        CHECK(s_in.recorder_include_mic == true);
+        CHECK(s_in.recorder_clip_hotkey_enabled == false);
+        CHECK(s_in.recorder_clip_chord.key == strata::key::f8);
+        CHECK(s_in.recorder_clip_chord.ctrl && !s_in.recorder_clip_chord.shift && s_in.recorder_clip_chord.alt);
+        CHECK(s_in.recorder_session_quality == 1);
+        CHECK(s_in.recorder_max_disk_mb == 4096);
+    }
+
+    std::filesystem::remove_all(tmp_root, ec);
+}
+
+void test_phase3a_agc_cjk_and_fragments()
+{
+    using namespace vrctt;
+
+    // 1. StreamingAgc lifts whisper-quiet (-42 dBFS) voice bursts without boosting steady ambient floor
+    {
+        audio::StreamingAgc agc;
+        agc.configure(0.095f, 10.0f);
+
+        // 0.6s steady quiet ambient floor (~0.0006 RMS)
+        std::vector<float> floor_blk(320, 0.0006f);
+        for (int i = 0; i < 30; ++i) {
+            std::vector<float> tmp = floor_blk;
+            agc.process_inplace(tmp);
+        }
+        CHECK(agc.current_gain() <= 1.2f); // Never amplifies steady background floor!
+
+        // 0.5s quiet voice burst (~0.008 RMS = -42 dBFS)
+        float lifted_rms = 0.0f;
+        for (int i = 0; i < 25; ++i) {
+            std::vector<float> speech(320);
+            for (int k = 0; k < 320; ++k) {
+                speech[k] = 0.011f * std::sin(2.0f * 3.1415926f * 260.0f * static_cast<float>(i * 320 + k) / 16000.0f);
+            }
+            agc.process_inplace(speech);
+            lifted_rms = audio::measure_levels(speech).rms;
+        }
+        CHECK(agc.current_gain() >= 5.0f);
+        CHECK(lifted_rms >= 0.055f); // Lifted squarely into Silero VAD sweet spot
+    }
+
+    // 2. CJK stray-space cleanup (fixes SenseVoice intra-word Japanese spaces while preserving Latin spacing)
+    {
+        const auto g = core::Glossary::defaults();
+        CHECK(core::normalize_asr_text("お 客 さ んとも 調整", "ja", g) == "お客さんとも調整");
+        CHECK(core::normalize_asr_text("今 の 自分 の 価覚", "ja", g) == "今の自分の価覚");
+        CHECK(core::normalize_asr_text("VRChat で 遊ぶ", "ja", g) == "VRChat で遊ぶ");
+        CHECK(core::normalize_asr_text("买的 宝锋 DM32", "zh", g) == "买的宝锋 DM32");
+    }
+
+    // 3. Clipped single-char fragment filter + cross-language universal loanwords
+    {
+        const auto g = core::Glossary::defaults();
+        CHECK(!asr::filter_asr_output("す。", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(!asr::filter_asr_output("で。", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(!asr::filter_asr_output("С", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(asr::filter_asr_output("好。", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(asr::filter_asr_output("Я.", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(asr::filter_asr_output("はい。", 0.1f, g.blocked_hallucinations).keep);
+        CHECK(asr::matches_locked_asr_script("Okay.", "ru"));
+        CHECK(asr::matches_locked_asr_script("GG!", "ja"));
+        CHECK(!asr::matches_locked_asr_script("Today, someone I get assist.", "ru"));
+    }
+
+    // 4. STFT Stereo Center-Focus preserves centered voice (L==R) while attenuating hard-panned side chatter
+    {
+        audio::StereoCenterFocus cf;
+        cf.set_level(2); // Focused
+
+        std::vector<float> centered(4096 * 2, 0.0f);
+        std::vector<float> left_only(4096 * 2, 0.0f);
+        for (int i = 0; i < 4096; ++i) {
+            const float s = 0.25f * std::sin(2.0f * 3.1415926f * 500.0f * static_cast<float>(i) / 48000.0f);
+            centered[static_cast<std::size_t>(i) * 2]      = s;
+            centered[static_cast<std::size_t>(i) * 2 + 1]  = s;
+            left_only[static_cast<std::size_t>(i) * 2]     = s * 2.0f; // Same mono average energy as centered, 100% left-panned
+            left_only[static_cast<std::size_t>(i) * 2 + 1] = 0.0f;
+        }
+        std::vector<float> out_c, out_l;
+        cf.process_stereo_to_mono(centered, 2, 1.0f, out_c);
+        cf.reset();
+        cf.process_stereo_to_mono(left_only, 2, 1.0f, out_l);
+        CHECK(out_c.size() >= 3000 && out_l.size() >= 3000);
+        // Compare steady-state tail RMS (after initial overlap ramp)
+        const float rms_c = audio::measure_levels({out_c.data() + 1024, out_c.size() - 1024}).rms;
+        const float rms_l = audio::measure_levels({out_l.data() + 1024, out_l.size() - 1024}).rms;
+        CHECK(rms_c > 0.16f);             // Centered voice passes at near-unity (~0.177 RMS)
+        CHECK(rms_l < rms_c * 0.40f);     // Hard-panned off-axis speaker attenuated by >8 dB
+    }
+}
+
 int main()
 {
     test_utf8_and_chatbox_split();
@@ -2301,6 +2591,8 @@ int main()
     test_noise_oscquery_tts_and_profiles();
     test_perf_optimizations_and_human_speech();
     test_vr_overlay_logic();
+    test_flight_recorder();
+    test_phase3a_agc_cjk_and_fragments();
 
     // Optional live integration test (triggered via VRC_RTT_LIVE_AIVIS_EXE / VRC_RTT_LIVE_7Z env vars)
     {

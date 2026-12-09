@@ -542,11 +542,91 @@ std::string fold_utf8_case_same_len(std::string_view utf8)
     return out;
 }
 
+namespace {
+
+bool is_cjk_or_kana_cp(char32_t cp) noexcept
+{
+    return (cp >= 0x3000u && cp <= 0x30FFu) || // CJK symbols/punct + Hiragana + Katakana
+           (cp >= 0x3400u && cp <= 0x9FFFu) || // CJK Unified Ideographs + Ext A
+           (cp >= 0xF900u && cp <= 0xFAFFu) || // CJK Compatibility Ideographs
+           (cp >= 0xFF01u && cp <= 0xFF9Fu);   // Fullwidth punct + Halfwidth Katakana
+}
+
+char32_t decode_cp_at(std::string_view s, std::size_t pos, std::size_t& out_len) noexcept
+{
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80u) {
+        out_len = 1;
+        return b0;
+    }
+    if ((b0 & 0xe0u) == 0xc0u && pos + 1 < s.size()) {
+        out_len = 2;
+        return (static_cast<char32_t>(b0 & 0x1fu) << 6) |
+               static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3fu);
+    }
+    if ((b0 & 0xf0u) == 0xe0u && pos + 2 < s.size()) {
+        out_len = 3;
+        return (static_cast<char32_t>(b0 & 0x0fu) << 12) |
+               (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3fu) << 6) |
+               static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3fu);
+    }
+    if ((b0 & 0xf8u) == 0xf0u && pos + 3 < s.size()) {
+        out_len = 4;
+        return (static_cast<char32_t>(b0 & 0x07u) << 18) |
+               (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3fu) << 12) |
+               (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3fu) << 6) |
+               static_cast<char32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3fu);
+    }
+    out_len = 1;
+    return b0;
+}
+
+// Removes stray intra-word ASCII spaces emitted by SenseVoice/CTC decoders between CJK/Kana characters
+// (e.g. "お 客 さ んとも 調整" -> "お客さんとも調整") while keeping spaces adjacent to Latin/ASCII words.
+std::string collapse_cjk_stray_spaces(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    bool prev_cjk = false;
+    for (std::size_t i = 0; i < s.size();) {
+        if (s[i] == ' ') {
+            std::size_t j = i;
+            while (j < s.size() && s[j] == ' ') { ++j; }
+            if (prev_cjk && j < s.size()) {
+                std::size_t nlen = 0;
+                const char32_t ncp = decode_cp_at(s, j, nlen);
+                if (is_cjk_or_kana_cp(ncp)) {
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_back(' ');
+            prev_cjk = false;
+            i        = j;
+            continue;
+        }
+        std::size_t len = 0;
+        const char32_t cp = decode_cp_at(s, i, len);
+        out.append(s.substr(i, len));
+        prev_cjk = is_cjk_or_kana_cp(cp);
+        i += len;
+    }
+    return out;
+}
+
+} // namespace
+
 std::string normalize_asr_text(std::string_view text,
                                std::string_view src_lang,
                                const Glossary&  glossary)
 {
     if (text.empty()) { return {}; }
+
+    std::string cleaned_input;
+    if (src_lang == "ja" || src_lang == "zh" || src_lang == "zh-tw") {
+        cleaned_input = collapse_cjk_stray_spaces(text);
+        text          = cleaned_input;
+    }
 
     struct AliasRule {
         std::string      folded_alias;

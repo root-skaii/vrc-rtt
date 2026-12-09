@@ -4,7 +4,9 @@
 #include "asr/sherpa_engine.hpp"
 #include "asr/vad_segmenter.hpp"
 #include "asr/whisper_engine.hpp"
+#include "audio/flight_recorder.hpp"
 #include "audio/noise_suppressor.hpp"
+#include "audio/resampler.hpp"
 #include "audio/tts_engine.hpp"
 #include "audio/wasapi_capture.hpp"
 #include "core/env.hpp"
@@ -93,6 +95,8 @@ struct PipelineSnapshot {
     bool          silero_loaded{};
     bool          ten_vad_loaded{};
     bool          gtcrn_loaded{};
+    bool          dpdfnet_loaded{};
+    bool          ced_tagger_loaded{};
     bool          local_llm_running{};
     bool          osc_recv_bound{};
     int           osc_active_send_port{9000};
@@ -130,6 +134,7 @@ struct PipelineSnapshot {
 
     std::vector<core::UtteranceRecord> items;
     TelemetryStats                     telemetry;
+    audio::FlightRecorderStatus        recorder;
 };
 
 struct AsrJob {
@@ -204,6 +209,15 @@ public:
     [[nodiscard]] std::string         take_voice_draft();
     void clear_history();
 
+    // Local Audio Flight Recorder (strictly local-only research capture)
+    void apply_recorder_settings();
+    bool save_recorder_incident_clip(std::string tag = {});
+    bool tag_last_recorder_incident(std::string tag);
+    bool start_recorder_session();
+    void stop_recorder_session();
+    void delete_all_recordings();
+    [[nodiscard]] bool take_recorder_hotkey_toast() noexcept;
+
     // Safely unloads model if active, then deletes it via ModelManager.
     bool delete_model_safely(std::string_view id, std::string* err_out = nullptr);
     // Unloads all Sherpa-ONNX instances and frees sherpa-onnx-c-api.dll so runtime files can be upgraded.
@@ -275,6 +289,7 @@ private:
     void configure_tts();
     void enqueue_asr(AsrJob job);
     void push_wake();
+    [[nodiscard]] core::Json build_recorder_settings_snapshot() const;
 
     core::Settings&            settings_;
     core::EnvConfig&           env_;
@@ -302,8 +317,11 @@ private:
     std::unique_ptr<asr::SherpaTenVadInstance> mic_ten_vad_;
     std::unique_ptr<asr::SherpaTenVadInstance> peer_ten_vad_;
     asr::SherpaGtcrnDenoiser                   mic_gtcrn_;
+    asr::SherpaGtcrnDenoiser                   peer_dpdfnet_;
+    asr::SherpaAudioTagger                     peer_ced_tagger_;
     audio::NoiseSuppressor              mic_ns_;
     audio::NoiseSuppressor              peer_ns_;
+    audio::StreamingAgc                 peer_agc_;
     std::vector<float>                  mic_ns_buf_;
     std::vector<float>                  peer_ns_buf_;
     asr::VadSegmenter                   mic_seg_;
@@ -314,11 +332,14 @@ private:
     translate::TranslationRouter router_;
     osc::VrchatOsc               osc_;
     audio::TtsEngine             tts_;
+    audio::FlightRecorder        recorder_;
 
     std::atomic<bool>         stop_req_{false};
     std::atomic<bool>         vrchat_muted_{false};
     std::atomic<bool>         ptt_down_{false};
     bool                      tts_passthrough_prev_{false};
+    bool                      recorder_clip_prev_{false};
+    std::atomic<bool>         recorder_hotkey_saved_toast_{false};
     std::atomic<bool>         peer_speaking_atomic_{false};
     std::atomic<std::int64_t> last_peer_voice_ms_{0};
     std::atomic<float>        last_peer_rms_{0.0f};

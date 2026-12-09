@@ -1,5 +1,6 @@
 #include "audio/wasapi_capture.hpp"
 
+#include "audio/noise_suppressor.hpp"
 #include "audio/resampler.hpp"
 #include "core/log.hpp"
 #include "core/text.hpp"
@@ -155,11 +156,19 @@ bool parse_wave_format(const WAVEFORMATEX* wf, InputFormatDesc& out)
     return false;
 }
 
-void decode_to_mono(const BYTE* data, UINT32 frames, const InputFormatDesc& fmt, float gain, std::vector<float>& mono_out)
+void decode_to_mono(const BYTE*         data,
+                    UINT32              frames,
+                    const InputFormatDesc& fmt,
+                    float               gain,
+                    std::vector<float>& mono_out,
+                    std::vector<float>* raw_interleaved_out = nullptr)
 {
     mono_out.resize(frames);
-    const int ch       = fmt.channels;
+    const int   ch     = fmt.channels;
     const float inv_ch = 1.0f / static_cast<float>(ch);
+    if (raw_interleaved_out != nullptr) {
+        raw_interleaved_out->resize(static_cast<std::size_t>(frames) * static_cast<std::size_t>(ch));
+    }
 
     for (UINT32 f = 0; f < frames; ++f) {
         float sum = 0.0f;
@@ -193,6 +202,9 @@ void decode_to_mono(const BYTE* data, UINT32 frames, const InputFormatDesc& fmt,
                 v = static_cast<float>(static_cast<double>(s) / 2147483648.0);
                 break;
             }
+            }
+            if (raw_interleaved_out != nullptr) {
+                (*raw_interleaved_out)[idx] = v;
             }
             sum += v;
         }
@@ -393,13 +405,13 @@ WasapiCaptureStream::~WasapiCaptureStream()
     stop();
 }
 
-bool WasapiCaptureStream::start(CaptureConfig cfg, AudioCallback on_audio)
+bool WasapiCaptureStream::start(CaptureConfig cfg, AudioCallback on_audio, RawAudioCallback on_raw)
 {
     stop();
     stop_req_.store(false, std::memory_order_release);
     gain_.store(cfg.gain, std::memory_order_relaxed);
-    thread_ = std::jthread{[this, cfg = std::move(cfg), cb = std::move(on_audio)]() mutable {
-        run_loop(cfg, cb);
+    thread_ = std::jthread{[this, cfg = std::move(cfg), cb = std::move(on_audio), raw_cb = std::move(on_raw)]() mutable {
+        run_loop(cfg, cb, raw_cb);
     }};
     return true;
 }
@@ -418,7 +430,7 @@ std::string WasapiCaptureStream::status_label() const
     return status_label_;
 }
 
-void WasapiCaptureStream::run_loop(CaptureConfig cfg, AudioCallback on_audio)
+void WasapiCaptureStream::run_loop(CaptureConfig cfg, AudioCallback on_audio, RawAudioCallback on_raw)
 {
     CoInitGuard co;
     DWORD       mmcss_idx = 0;
@@ -432,6 +444,8 @@ void WasapiCaptureStream::run_loop(CaptureConfig cfg, AudioCallback on_audio)
 
     SincResampler      resampler;
     HighPassFilter     hpf;
+    StereoCenterFocus  center_focus;
+    std::vector<float> raw_interleaved;
     std::vector<float> mono_in;
     std::vector<float> mono_16k;
     std::uint32_t      attached_pid = 0;
@@ -501,6 +515,7 @@ void WasapiCaptureStream::run_loop(CaptureConfig cfg, AudioCallback on_audio)
 
         resampler.configure(fmt.sample_rate, 16000);
         hpf.configure(16000.0f, 80.0f);
+        center_focus.reset();
 
         auto last_pid_poll  = std::chrono::steady_clock::now();
         auto last_packet_at = std::chrono::steady_clock::now();
@@ -573,10 +588,27 @@ void WasapiCaptureStream::run_loop(CaptureConfig cfg, AudioCallback on_audio)
 
                 const bool is_muted = muted_.load(std::memory_order_relaxed);
                 if (frames > 0 && !is_muted) {
+                    const int  cf_lvl   = center_focus_level_.load(std::memory_order_acquire);
+                    const bool use_cf   = (cf_lvl > 0 && fmt.channels >= 2);
+                    const bool want_raw = static_cast<bool>(on_raw) && raw_tap_enabled_.load(std::memory_order_acquire);
+                    const float g       = gain_.load(std::memory_order_relaxed);
+                    center_focus.set_level(use_cf ? cf_lvl : 0);
+
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == nullptr) {
                         mono_in.assign(frames, 0.0f);
+                        if (want_raw) {
+                            raw_interleaved.assign(static_cast<std::size_t>(frames) * static_cast<std::size_t>(fmt.channels), 0.0f);
+                            on_raw(raw_interleaved, fmt.sample_rate, fmt.channels);
+                        }
                     } else {
-                        decode_to_mono(data, frames, fmt, gain_.load(std::memory_order_relaxed), mono_in);
+                        decode_to_mono(data, frames, fmt, g,
+                                       mono_in, (want_raw || use_cf) ? &raw_interleaved : nullptr);
+                        if (want_raw) {
+                            on_raw(raw_interleaved, fmt.sample_rate, fmt.channels);
+                        }
+                        if (use_cf) {
+                            center_focus.process_stereo_to_mono(raw_interleaved, fmt.channels, g, mono_in);
+                        }
                     }
                     mono_16k.clear();
                     resampler.process(mono_in, mono_16k);

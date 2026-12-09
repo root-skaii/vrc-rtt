@@ -9,6 +9,7 @@ build/
 models/
 logs/
 sessions/
+recordings/
 runtime/
 settings.ini
 ui.ini

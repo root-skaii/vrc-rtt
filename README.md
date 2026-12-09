@@ -1,6 +1,6 @@
 # VRC-RTT
 
-A lightweight, real-time voice translator for **VRChat** on Windows.
+Real-time voice translator for **VRChat** on Windows.
 
 Speak normally into your microphone and VRC-RTT translates what you say into your friend's language and types it straight into the VRChat chatbox. At the same time, it listens **only** to VRChat (ignoring Discord, YouTube, or music) and translates what other players say back to you in a live feed or an optional floating overlay.
 

@@ -35,6 +35,12 @@ struct SherpaApi {
     decltype(&SherpaOnnxOfflineSpeechDenoiserRun)      sd_run{};
     decltype(&SherpaOnnxDestroyDenoisedAudio)          sd_free_audio{};
 
+    decltype(&SherpaOnnxCreateAudioTagging)              at_create{};
+    decltype(&SherpaOnnxDestroyAudioTagging)             at_destroy{};
+    decltype(&SherpaOnnxAudioTaggingCreateOfflineStream) at_create_stream{};
+    decltype(&SherpaOnnxAudioTaggingCompute)             at_compute{};
+    decltype(&SherpaOnnxAudioTaggingFreeResults)         at_free_results{};
+
     decltype(&SherpaOnnxCreateOfflineRecognizer)       asr_create{};
     decltype(&SherpaOnnxDestroyOfflineRecognizer)      asr_destroy{};
     decltype(&SherpaOnnxCreateOfflineStream)           stream_create{};
@@ -104,11 +110,18 @@ bool ensure_sherpa_loaded(std::string_view dll_path, std::string* err_out)
         resolve_fn(mod, "SherpaOnnxGetOfflineStreamResult", g_sherpa.stream_result) &&
         resolve_fn(mod, "SherpaOnnxDestroyOfflineRecognizerResult", g_sherpa.result_destroy);
 
-    // Optional GTCRN speech denoiser exports (present in sherpa-onnx v1.11+ / v2.0+)
+    // Optional GTCRN / DPDFNet speech denoiser exports (present in sherpa-onnx v1.11+ / v2.0+)
     (void)resolve_fn(mod, "SherpaOnnxCreateOfflineSpeechDenoiser", g_sherpa.sd_create);
     (void)resolve_fn(mod, "SherpaOnnxDestroyOfflineSpeechDenoiser", g_sherpa.sd_destroy);
     (void)resolve_fn(mod, "SherpaOnnxOfflineSpeechDenoiserRun", g_sherpa.sd_run);
     (void)resolve_fn(mod, "SherpaOnnxDestroyDenoisedAudio", g_sherpa.sd_free_audio);
+
+    // Optional Audio Tagging exports (CED-Mini / Zipformer)
+    (void)resolve_fn(mod, "SherpaOnnxCreateAudioTagging", g_sherpa.at_create);
+    (void)resolve_fn(mod, "SherpaOnnxDestroyAudioTagging", g_sherpa.at_destroy);
+    (void)resolve_fn(mod, "SherpaOnnxAudioTaggingCreateOfflineStream", g_sherpa.at_create_stream);
+    (void)resolve_fn(mod, "SherpaOnnxAudioTaggingCompute", g_sherpa.at_compute);
+    (void)resolve_fn(mod, "SherpaOnnxAudioTaggingFreeResults", g_sherpa.at_free_results);
 
     // Optional OfflineTts exports (stubbed in -no-tts-lib, active in full -lib runtime)
     (void)resolve_fn(mod, "SherpaOnnxCreateOfflineTts", g_sherpa.tts_create);
@@ -375,8 +388,49 @@ bool SherpaGtcrnDenoiser::load(std::string_view sherpa_dll_path, std::string_vie
     }
     sd_         = sd;
     model_path_ = mpath;
+    is_dpdfnet_.store(false, std::memory_order_release);
     loaded_.store(true, std::memory_order_release);
     core::log::info("AUDIO", "Loaded GTCRN neural speech denoiser ({})", mpath);
+    return true;
+}
+
+bool SherpaGtcrnDenoiser::load_dpdfnet(std::string_view sherpa_dll_path,
+                                       std::string_view model_path,
+                                       float            attenuation_limit_db,
+                                       int              n_threads)
+{
+    unload();
+    std::string err;
+    if (!ensure_sherpa_loaded(sherpa_dll_path, &err)) {
+        return false;
+    }
+    if (!g_sherpa.sd_create || !g_sherpa.sd_destroy || !g_sherpa.sd_run || !g_sherpa.sd_free_audio) {
+        core::log::warn("AUDIO", "Loaded Sherpa-ONNX DLL does not export speech denoiser API");
+        return false;
+    }
+
+    const std::lock_guard lock{mu_};
+    const std::string     mpath{model_path};
+
+    SherpaOnnxOfflineSpeechDenoiserConfig cfg{};
+    std::memset(&cfg, 0, sizeof(cfg));
+    cfg.model.dpdfnet.model                = mpath.c_str();
+    cfg.model.dpdfnet.attenuation_limit_db = std::clamp(attenuation_limit_db, 0.0f, 100.0f);
+    cfg.model.num_threads                  = std::clamp(n_threads, 1, 2);
+    cfg.model.provider                     = "cpu";
+    cfg.model.debug                        = 0;
+
+    const auto* sd = g_sherpa.sd_create(&cfg);
+    if (sd == nullptr) {
+        core::log::warn("AUDIO", "Failed to load DPDFNet neural denoiser from {}", mpath);
+        return false;
+    }
+    sd_         = sd;
+    model_path_ = mpath;
+    is_dpdfnet_.store(true, std::memory_order_release);
+    loaded_.store(true, std::memory_order_release);
+    core::log::info("AUDIO", "Loaded DPDFNet neural speech denoiser (atten={:.0f} dB, {})",
+                    cfg.model.dpdfnet.attenuation_limit_db, mpath);
     return true;
 }
 
@@ -384,6 +438,7 @@ void SherpaGtcrnDenoiser::unload()
 {
     const std::lock_guard lock{mu_};
     loaded_.store(false, std::memory_order_release);
+    is_dpdfnet_.store(false, std::memory_order_release);
     if (sd_ != nullptr && g_sherpa.loaded && g_sherpa.sd_destroy) {
         g_sherpa.sd_destroy(static_cast<const SherpaOnnxOfflineSpeechDenoiser*>(sd_));
         sd_ = nullptr;
@@ -415,6 +470,138 @@ bool SherpaGtcrnDenoiser::denoise_inplace(std::vector<float>& samples_16k)
     samples_16k.assign(out->samples, out->samples + out->n);
     g_sherpa.sd_free_audio(out);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// SherpaAudioTagger (CED-Mini AudioSet scene classifier)
+// ---------------------------------------------------------------------------
+
+SherpaAudioTagger::~SherpaAudioTagger()
+{
+    unload();
+}
+
+bool SherpaAudioTagger::load(std::string_view sherpa_dll_path,
+                             std::string_view ced_model_path,
+                             std::string_view labels_csv_path,
+                             int              n_threads)
+{
+    unload();
+    std::string err;
+    if (!ensure_sherpa_loaded(sherpa_dll_path, &err)) {
+        return false;
+    }
+    if (!g_sherpa.at_create || !g_sherpa.at_destroy || !g_sherpa.at_create_stream ||
+        !g_sherpa.at_compute || !g_sherpa.at_free_results || !g_sherpa.stream_accept || !g_sherpa.stream_destroy) {
+        core::log::warn("AUDIO", "Loaded Sherpa-ONNX DLL does not export AudioTagging API");
+        return false;
+    }
+
+    const std::lock_guard lock{mu_};
+    const std::string     mpath{ced_model_path};
+    const std::string     lpath{labels_csv_path};
+
+    SherpaOnnxAudioTaggingConfig cfg{};
+    std::memset(&cfg, 0, sizeof(cfg));
+    cfg.model.ced         = mpath.c_str();
+    cfg.model.num_threads = std::clamp(n_threads, 1, 2);
+    cfg.model.provider    = "cpu";
+    cfg.model.debug       = 0;
+    cfg.labels            = lpath.c_str();
+    cfg.top_k             = 6;
+
+    const auto* t = g_sherpa.at_create(&cfg);
+    if (t == nullptr) {
+        core::log::warn("AUDIO", "Failed to load CED-Mini Audio Tagger from {}", mpath);
+        return false;
+    }
+    tagger_     = t;
+    model_path_ = mpath;
+    loaded_.store(true, std::memory_order_release);
+    core::log::info("AUDIO", "Loaded CED-Mini Audio Event Tagger ({})", mpath);
+    return true;
+}
+
+void SherpaAudioTagger::unload()
+{
+    const std::lock_guard lock{mu_};
+    loaded_.store(false, std::memory_order_release);
+    if (tagger_ != nullptr && g_sherpa.loaded && g_sherpa.at_destroy) {
+        g_sherpa.at_destroy(static_cast<const SherpaOnnxAudioTagging*>(tagger_));
+        tagger_ = nullptr;
+    }
+    model_path_.clear();
+}
+
+std::string SherpaAudioTagger::loaded_model_path() const
+{
+    const std::lock_guard lock{mu_};
+    return model_path_;
+}
+
+AudioSceneTags SherpaAudioTagger::classify(std::span<const float> samples_16k, int top_k)
+{
+    AudioSceneTags out{};
+    if (samples_16k.size() < 3200u) { return out; } // Need >= 200 ms for reliable AudioSet tagging
+
+    const std::lock_guard lock{mu_};
+    if (tagger_ == nullptr || !g_sherpa.loaded || !g_sherpa.at_compute) { return out; }
+
+    const auto* at     = static_cast<const SherpaOnnxAudioTagging*>(tagger_);
+    const auto* stream = g_sherpa.at_create_stream(at);
+    if (stream == nullptr) { return out; }
+
+    g_sherpa.stream_accept(stream, 16000, samples_16k.data(), static_cast<int32_t>(samples_16k.size()));
+    const auto* const* events = g_sherpa.at_compute(at, stream, std::clamp(top_k, 1, 12));
+    if (events != nullptr) {
+        out.ok = true;
+        for (int i = 0; events[i] != nullptr; ++i) {
+            const auto& ev   = *events[i];
+            const float prob = ev.prob;
+            const std::string name_lo = core::text::to_lower_ascii(ev.name ? std::string_view{ev.name} : std::string_view{});
+            if (i == 0) {
+                out.top_label = ev.name ? std::string{ev.name} : std::string{};
+                out.top_prob  = prob;
+            }
+            if (name_lo.find("speech") != std::string::npos ||
+                name_lo.find("conversation") != std::string::npos ||
+                name_lo.find("narration") != std::string::npos ||
+                name_lo.find("whispering") != std::string::npos ||
+                name_lo.find("babbling") != std::string::npos) {
+                out.speech_prob = std::max(out.speech_prob, prob);
+            }
+            if (name_lo.find("singing") != std::string::npos ||
+                name_lo.find("choir") != std::string::npos ||
+                name_lo.find("chant") != std::string::npos ||
+                name_lo.find("vocal music") != std::string::npos ||
+                name_lo.find("rapping") != std::string::npos) {
+                out.singing_prob = std::max(out.singing_prob, prob);
+            }
+            if (name_lo.find("music") != std::string::npos ||
+                name_lo.find("guitar") != std::string::npos ||
+                name_lo.find("plucked") != std::string::npos ||
+                name_lo.find("piano") != std::string::npos ||
+                name_lo.find("drum") != std::string::npos ||
+                name_lo.find("accordion") != std::string::npos ||
+                name_lo.find("synthesizer") != std::string::npos) {
+                out.music_prob = std::max(out.music_prob, prob);
+            }
+            if (name_lo.find("sound effect") != std::string::npos ||
+                name_lo.find("siren") != std::string::npos ||
+                name_lo.find("horn") != std::string::npos ||
+                name_lo.find("explosion") != std::string::npos ||
+                name_lo.find("gunshot") != std::string::npos ||
+                name_lo.find("alarm") != std::string::npos ||
+                name_lo.find("beep") != std::string::npos ||
+                name_lo.find("buzzer") != std::string::npos ||
+                name_lo.find("applause") != std::string::npos) {
+                out.sfx_prob = std::max(out.sfx_prob, prob);
+            }
+        }
+        g_sherpa.at_free_results(events);
+    }
+    g_sherpa.stream_destroy(stream);
+    return out;
 }
 
 // ---------------------------------------------------------------------------

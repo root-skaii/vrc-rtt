@@ -53,7 +53,28 @@ struct LevelMetrics {
 
 [[nodiscard]] LevelMetrics measure_levels(std::span<const float> samples) noexcept;
 
+// Noise-floor-aware streaming Automatic Gain Control (16 kHz mono) designed to run BEFORE VAD.
+// Tracks the slow ambient noise floor separately from speech bursts so whisper-quiet VRChat avatars
+// (-40..-50 dBFS) are lifted smoothly into Silero VAD's sweet spot without amplifying steady background noise.
+class StreamingAgc {
+public:
+    void configure(float target_rms = 0.095f, float max_gain = 10.0f) noexcept;
+    void reset() noexcept;
+    void process_inplace(std::span<float> samples_16k) noexcept;
+
+    [[nodiscard]] float current_gain() const noexcept { return gain_; }
+    [[nodiscard]] float noise_floor_rms() const noexcept { return noise_floor_; }
+
+private:
+    float target_rms_{0.095f};
+    float max_gain_{10.0f};
+    float noise_floor_{0.003f};
+    float gain_{1.0f};
+    int   hold_frames_{0};
+    bool  bootstrapped_{false};
+};
+
 // Gently normalizes quiet speech segments toward target RMS without clipping.
-void normalize_utterance(std::span<float> samples, float target_rms = 0.10f, float max_gain = 6.0f) noexcept;
+void normalize_utterance(std::span<float> samples, float target_rms = 0.11f, float max_gain = 10.0f) noexcept;
 
 } // namespace vrctt::audio

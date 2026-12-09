@@ -28,32 +28,32 @@ If you're not into AI terms, here's all you need to know:
 
 - **Silero VAD v6.2.0** (~864 KB) - **recommended default** neural VAD (`~24 ms` / `0.0035x RTF`, zero room-fan false positives, zero extra runtime).
 - **TEN VAD (16 ms Low-Latency)** (~324 KB) - optional 16 ms-hop neural VAD (`~40 ms` / `0.0059x RTF`) for rapid speech-end cuts (raise threshold slightly on noisy mics; requires **Sherpa-ONNX** runtime in Section 5).
+- **DPDFNet Baseline Enhancer (12 dB Cap)** (~8.4 MB) - dual-path neural enhancer capped at `12 dB` (`~0.11x RTF` CPU) that reduces guitar/music/soundpad interference while keeping speech and singing formants intact (requires **Sherpa-ONNX** runtime).
+- **CED-Mini Audio Scene Tagger (Smart Music Router)** (~10 MB) - fast `~30 ms` CPU audio classifier (`Speech / Music / Singing / SFX`) that bypasses DPDFNet on clean speech, auto-engages DPDFNet 12 dB on singing/music, tags lyrics with `♪`, and optionally filters pure non-speech soundpads (requires **Sherpa-ONNX** runtime).
 - **GTCRN Neural Speech Denoiser** (~523 KB) - optional offline neural mic denoiser (`~0.07x RTF`, single-threaded CPU) that strips mechanical keyboards, mouse clicks, and loud fan noise before Speech-to-Text (leave off in quiet rooms for minimum latency; requires **Sherpa-ONNX** runtime).
 
 ---
 
 ## 2. Speech-to-Text (S2T)
 
-This is what hears your voice and VRChat players' voices. It runs **locally on your PC** (free, no internet needed).
+This is what hears your voice and VRChat players' voices. It runs **locally on your PC** (free, no internet needed). The catalog is curated to 10 proven, non-redundant models across every hardware tier:
 
-- **My Mic vs. VRChat tabs**: You can use one all-around model for both, **or** assign a different specialist model to each side (for example, a Russian-tuned model for your mic and a Japanese or Chinese model for VRChat).
+- **My Mic vs. VRChat tabs**: You can use one all-around model for both, **or** assign a different specialist model to each side (for example, `GigaAM-v4` or `Parakeet` for your Russian/English mic and `SenseVoiceSmall` or `Qwen3-ASR 1.7B` for Japanese/Chinese VRChat peers).
 - **Recommended picks**:
-  - Look for the **Recommended** badge or the "Recommended for ..." line right above the list-that's usually the best starting point for your language.
-  - **Best for Russian, English & European languages**: `Parakeet TDT 0.6B v3 (Q8_0)` (fast Vulkan GPU, zero silence hallucinations) or `(Q4_K)` (blazing fast on pure CPU with 0 VRAM).
-  - **Fast 0-VRAM CPU Japanese, Korean, Chinese & Russian (via Sherpa-ONNX)**: `GigaAM-v4 (RU+EN)` (`~311 ms`, `4.2%` err, zero silence hallucinations), `SenseVoiceSmall CJK+EN (ONNX INT8)` (`~234 ms`, matches Whisper Turbo GPU on Japanese & Korean), `Parakeet TDT-CTC 0.6B JA (ONNX INT8)`, or `Moonshine v2` (`EN`, `JA`, `ZH`, `KO`).
-  - **Good all-rounders for Japanese & all 30+ languages**: `Whisper Large-v3-Turbo (Q8_0)` (`~155 ms` GPU with Dynamic Audio Context) or `(Q5_0)` - fast and works across all 30+ languages.
-  - **Language specialists**: Dedicated models for Russian (`Podlodka`, `GigaAM-v4`), English (`Moonshine`, `Whisper EN`), German (`Whisper Turbo DE`), Japanese (`Parakeet JA`, `Moonshine JA`), Korean (`Moonshine KO`), and Chinese (`Moonshine ZH`, `Qwen3-ASR`). *(Note: `Kotoba-Whisper v2.0` was removed after benchmarks showed 77% error rate from phrase looping.)*
-  - **Older PC / laptop without a dedicated graphics card**: Pick `Whisper Small (Q5_1)` or `Parakeet TDT 0.6B v3 (Q4_K)` (fast on CPU).
-  - **`Qwen3-ASR (0.6B / 1.7B)`**: A newer multilingual voice recognizer that's especially accurate for Chinese, Korean, and Japanese. *(Requires downloading a `llama-server` runtime in Section 4.)*
+  - **Best for Russian, English & 25 European languages**: `Parakeet TDT 0.6B v3 (Q8_0)` (114 ms Vulkan GPU, zero silence hallucinations) or `(Q4_K)` (440 ms pure CPU, 0 VRAM).
+  - **Best 0-VRAM CPU Specialists (via Sherpa-ONNX)**: `GigaAM-v4 (RU+EN)` (`159 MB`, zero silence hallucinations, top noisy/chaotic Russian accuracy) and `SenseVoiceSmall CJK+EN (INT8)` (`158 MB`, `~100–230 ms` CPU for JA/ZH/KO/EN).
+  - **Best Modern GPU Multilingual & Singing/Code-Switching**: `Qwen3-ASR 1.7B (Q8_0)` (~2.35 GB, excels on Japanese/Chinese/Korean, guitar singing & mixed-language lobbies) or `Qwen3-ASR 0.6B (Q8_0)` (~972 MB, faster). *(Requires a `llama-server` runtime in Section 5.)*
+  - **Best All-Round Global GPU (30+ languages incl. TH/VI/AR/HI/TR/HE)**: `Whisper Large-v3-Turbo (Q8_0)` (`~155 ms` GPU with Dynamic Audio Context), `Whisper Large-v3-Turbo (Q5_0)` (547 MB for 3–6 GB GPUs), or `Whisper Large-v3 (Q5_0)` (1.01 GB max-accuracy Whisper).
+  - **Ultra-Light CPU Global Fallback**: `Whisper Small (Q5_1)` (181 MB) for older CPU-only laptops needing rare languages outside Parakeet/SenseVoice.
 
 ---
 
 ## 3. Local Translation Models (GGUF) *(Optional)*
 
-You only need this section if you want **100% offline translation** (with **Local Offline Translator** selected in the **Engines** tab).
+You only need this section if you want **100% offline translation** (with **Local Offline Translator** selected in the **Engines** tab). Curated to 7 proven models:
 
-- **Dedicated MT**: Models built specifically for translation (fast, small, stay on task-great defaults like `PLaMo 3 Translate 0.8B/2B` for Japanese pairs or `HY-MT3 1.8B / 7B / 30B-A3B MoE` for 102-language coverage).
-- **Chat**: General-purpose local AI models (like `Gemma 4 E2B / E4B`, `Tiny Aya Global`, or `Qwen3.5 0.8B / 2B / 4B / 9B`) that also follow custom tone/style instructions.
+- **Dedicated MT**: Models built specifically for translation (fast, strict glossary adherence): `HY-MT3 1.8B (Q4_K_M)` (~1.26 GB, **Recommended** 102-language default), `PLaMo 3 Translate 2B (Q4_K_M)` (~1.68 GB, **Best Local Japanese**), `PLaMo 3 Translate 0.8B (Q4_K_M)` (~547 MB, **Fastest 0-VRAM CPU** at ~588 ms), and `HY-MT3 7B (Q4_K_M)` (~4.79 GB, flagship 102-language MT for 12+ GB VRAM).
+- **Chat**: General-purpose conversational models with strong VRChat slang, tone & back-check support: `Gemma 4 E2B IT (Q4_0)` (~2.65 GB, **Best Slang** across 140+ languages), `Qwen3.5 4B (Q4_K_M)` (~2.55 GB, strong CJK/multilingual chat), and `Gemma 4 E4B IT (Q4_0)` (~4.28 GB, flagship conversational for 8–12+ GB VRAM).
 
 ---
 
@@ -70,4 +70,4 @@ Self-contained neural voice models that run inside VRC-RTT on your CPU with **ze
 ## 5. Local Engine Runtimes (`llama-server` & `Sherpa-ONNX`) *(Optional)*
 
 - **`llama-server` (Vulkan / CUDA 12.4 / CUDA 13 / CPU)**: Needed for Section 3 offline GGUF translators or `Qwen3-ASR`. **Vulkan** (`~38 MB`) is the best default for almost every gaming PC (NVIDIA, AMD, Intel) and matches/beats CUDA 12.4 (`~766 MB`) on RTX 4060 in short VRChat sentences; **CUDA 13** targets modern RTX 40/50 drivers.
-- **`Sherpa-ONNX` (~8.2 MB)**: Full ONNX runtime DLLs powering **local neural TTS (Section 4)**, **TEN VAD**, **GTCRN neural denoiser**, **GigaAM-v4 RU+EN**, **Parakeet JA**, **SenseVoiceSmall**, and **Moonshine v2**. *(Older `-no-tts` installs show an **Upgrade** button here.)*
+- **`Sherpa-ONNX` (~8.2 MB)**: Full ONNX runtime DLLs powering **local neural TTS (Section 4)**, **TEN VAD**, **DPDFNet 12 dB**, **CED-Mini Router**, **GTCRN mic denoiser**, **GigaAM-v4 RU+EN**, and **SenseVoiceSmall CJK+EN**. *(Older `-no-tts` installs show an **Upgrade** button here.)*

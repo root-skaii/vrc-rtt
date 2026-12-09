@@ -232,6 +232,100 @@ LevelMetrics measure_levels(std::span<const float> samples) noexcept
     };
 }
 
+void StreamingAgc::configure(float target_rms, float max_gain) noexcept
+{
+    target_rms_ = std::clamp(target_rms, 0.02f, 0.25f);
+    max_gain_   = std::clamp(max_gain, 1.0f, 24.0f);
+    reset();
+}
+
+void StreamingAgc::reset() noexcept
+{
+    noise_floor_  = 0.0025f;
+    gain_         = 1.0f;
+    hold_frames_  = 0;
+    bootstrapped_ = false;
+}
+
+void StreamingAgc::process_inplace(std::span<float> samples_16k) noexcept
+{
+    if (samples_16k.empty()) { return; }
+
+    constexpr std::size_t k_frame      = 320;    // 20 ms @ 16 kHz
+    constexpr float       k_min_signal = 0.00045f; // ~ -67 dBFS (digital silence / quantization floor)
+    constexpr float       k_knee       = 0.78f;
+    constexpr float       k_headroom   = 0.19f;  // soft ceiling <= 0.97
+
+    for (std::size_t pos = 0; pos < samples_16k.size(); pos += k_frame) {
+        const std::size_t  n  = std::min(k_frame, samples_16k.size() - pos);
+        const LevelMetrics fm = measure_levels(samples_16k.subspan(pos, n));
+
+        // 1. Asymmetric ambient noise-floor tracker:
+        //    - Drops promptly into quiet pauses so quiet speakers aren't masked by an earlier loud speaker.
+        //    - Rises very slowly when energy is near floor (steady hum / low BGM) and freezes on speech bursts.
+        if (!bootstrapped_) {
+            if (fm.rms > 1e-5f) {
+                noise_floor_  = std::clamp(fm.rms, 0.0003f, 0.03f);
+                bootstrapped_ = true;
+            }
+        } else if (fm.rms > 1e-5f) {
+            const float ratio = fm.rms / std::max(noise_floor_, 0.00025f);
+            if (fm.rms < noise_floor_) {
+                noise_floor_ = 0.90f * noise_floor_ + 0.10f * fm.rms;
+            } else if (ratio < 1.85f) {
+                noise_floor_ = 0.994f * noise_floor_ + 0.006f * fm.rms;
+            } else if (ratio < 2.6f) {
+                noise_floor_ = 0.9985f * noise_floor_ + 0.0015f * fm.rms;
+            }
+            noise_floor_ = std::clamp(noise_floor_, 0.00025f, 0.05f);
+        }
+
+        // 2. SNR-gated gain target:
+        //    Only boost frames clearly standing above the ambient floor (prevents amplifying steady room hiss or BGM!).
+        const float snr = fm.rms / std::max(noise_floor_, 0.00025f);
+        float       desired = 1.0f;
+        float       alpha   = 0.06f;
+
+        if (fm.rms >= k_min_signal && snr >= 2.25f) {
+            // Cap boost so ambient floor is never pushed above ~0.018 RMS (~ -35 dBFS).
+            const float floor_safe_cap = std::clamp(0.018f / std::max(noise_floor_, 0.00025f), 1.0f, max_gain_);
+            const float eff_max_gain   = std::min(max_gain_, floor_safe_cap);
+            desired                    = std::clamp(target_rms_ / fm.rms, 0.65f, eff_max_gain);
+            // Fast pull-down if a loud avatar speaks; responsive smooth pull-up for quiet voices.
+            alpha       = (desired < gain_) ? 0.55f : 0.24f;
+            hold_frames_ = 14; // Hold gain ~280 ms across inter-syllable micro-pauses
+        } else if (fm.rms > target_rms_ * 1.4f) {
+            // Sudden loud transient / shout even before floor settles -> immediately attenuate safely.
+            desired = std::clamp(target_rms_ / fm.rms, 0.55f, 1.0f);
+            alpha   = 0.60f;
+        } else if (hold_frames_ > 0) {
+            --hold_frames_;
+            desired = gain_; // Keep steady gain across brief consonant/breath dips
+            alpha   = 0.0f;
+        } else {
+            // Idle silence or steady non-speech floor -> smoothly relax back to unity (1.0x)
+            desired = 1.0f;
+            alpha   = 0.05f;
+        }
+
+        const float prev_gain = gain_;
+        gain_                 = gain_ + alpha * (desired - gain_);
+
+        const float inv_n = 1.0f / static_cast<float>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float g = prev_gain + (gain_ - prev_gain) * (static_cast<float>(i) * inv_n);
+            const float x = std::isfinite(samples_16k[pos + i]) ? samples_16k[pos + i] : 0.0f;
+            float       y = x * g;
+            const float a = std::abs(y);
+            if (a > k_knee) {
+                const float compressed = k_knee + k_headroom * std::tanh((a - k_knee) / k_headroom);
+                y                      = (y < 0.0f) ? -compressed : compressed;
+            }
+            samples_16k[pos + i] = std::clamp(y, -0.98f, 0.98f);
+        }
+    }
+}
+
 void normalize_utterance(std::span<float> samples, float target_rms, float max_gain) noexcept
 {
     if (samples.empty()) { return; }
@@ -241,20 +335,20 @@ void normalize_utterance(std::span<float> samples, float target_rms, float max_g
     // Per-frame dynamic range compressor (AGC) + soft knee limiter:
     // lifts fading/distant VRChat voices smoothly toward `target_rms` without letting a single
     // loud mic pop/laugh pin the entire sentence down, and without boosting silent dropout gaps.
-    constexpr std::size_t k_frame      = 320; // 20 ms @ 16 kHz
-    constexpr float       k_noise_gate = 0.0045f;
-    constexpr float       k_knee       = 0.78f;
-    constexpr float       k_headroom   = 0.19f; // soft ceiling <= 0.97
+    constexpr std::size_t k_frame    = 320; // 20 ms @ 16 kHz
+    const float           noise_gate = std::clamp(overall.rms * 0.30f, 0.00045f, 0.0045f);
+    constexpr float       k_knee     = 0.78f;
+    constexpr float       k_headroom = 0.19f; // soft ceiling <= 0.97
 
     // Seed initial gain from overall active level (clamped conservatively) so the very first syllable is balanced.
-    float env_gain = std::clamp(target_rms / std::max(overall.rms, k_noise_gate), 0.65f, std::min(max_gain, 3.0f));
+    float env_gain = std::clamp(target_rms / std::max(overall.rms, noise_gate), 0.65f, std::min(max_gain, 5.0f));
 
     for (std::size_t pos = 0; pos < samples.size(); pos += k_frame) {
         const std::size_t n = std::min(k_frame, samples.size() - pos);
         const LevelMetrics fm = measure_levels(samples.subspan(pos, n));
 
         float desired = 1.0f;
-        if (fm.rms > k_noise_gate) {
+        if (fm.rms > noise_gate) {
             desired = std::clamp(target_rms / fm.rms, 0.45f, max_gain);
         } else {
             // Silent gap or internet packet-loss dropout: relax toward unity so background hiss isn't amplified.

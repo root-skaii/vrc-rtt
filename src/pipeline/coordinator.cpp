@@ -216,6 +216,8 @@ void Coordinator::start(std::function<void()> wake_ui)
 
     stop_req_.store(false, std::memory_order_release);
     session_.start_new_session(core::paths::sessions_dir(), settings_.save_session_jsonl);
+    recorder_.set_on_update([this] { push_wake(); });
+    apply_recorder_settings();
 
     mic_asr_.thread     = std::jthread{[this] { asr_worker_loop(true); }};
     peer_asr_.thread    = std::jthread{[this] { asr_worker_loop(false); }};
@@ -234,6 +236,7 @@ void Coordinator::stop()
     stop_req_.store(true, std::memory_order_release);
     mic_cap_.stop();
     peer_cap_.stop();
+    recorder_.stop();
     osc_.stop();
     tts_.stop();
     mic_asr_.cv.notify_all();
@@ -265,6 +268,8 @@ void Coordinator::stop()
         if (peer_ten_vad_) { peer_ten_vad_->unload(); }
     }
     mic_gtcrn_.unload();
+    peer_dpdfnet_.unload();
+    peer_ced_tagger_.unload();
     whisper_.unload_model();
     peer_whisper_.unload_model();
     qwen_asr_.unload_model();
@@ -472,6 +477,28 @@ void Coordinator::reload_asr_models_impl(const std::string& vad_id,
         }
     } else if (mic_gtcrn_.is_loaded()) {
         mic_gtcrn_.unload();
+    }
+
+    // Load optional DPDFNet Baseline (12 dB cap) for adaptive guitar/music/noise enhancement on VRChat peer audio.
+    const bool        want_dpdfnet = (settings_.peer_dpdfnet_enabled || settings_.peer_ced_tagger_enabled);
+    const std::string dpdf_path    = models_.path_for_id("dpdfnet-baseline");
+    if (want_dpdfnet && !sherpa_dll.empty() && models_.is_installed("dpdfnet-baseline")) {
+        if (!peer_dpdfnet_.is_loaded() || peer_dpdfnet_.loaded_model_path() != dpdf_path) {
+            (void)peer_dpdfnet_.load_dpdfnet(sherpa_dll, dpdf_path, 12.0f, 1);
+        }
+    } else if (peer_dpdfnet_.is_loaded()) {
+        peer_dpdfnet_.unload();
+    }
+
+    // Load optional CED-Mini Audio Scene Tagger (~30 ms CPU) for smart clean-speech bypass / music-DPDFNet routing.
+    const std::string ced_path   = models_.path_for_id("ced-mini-tagger");
+    const std::string ced_labels = models_.extra_path_for_id("ced-mini-tagger");
+    if (settings_.peer_ced_tagger_enabled && !sherpa_dll.empty() && models_.is_installed("ced-mini-tagger")) {
+        if (!peer_ced_tagger_.is_loaded() || peer_ced_tagger_.loaded_model_path() != ced_path) {
+            (void)peer_ced_tagger_.load(sherpa_dll, ced_path, ced_labels, 1);
+        }
+    } else if (peer_ced_tagger_.is_loaded()) {
+        peer_ced_tagger_.unload();
     }
 
     if (stop_req_.load(std::memory_order_acquire)) { return; }
@@ -781,6 +808,8 @@ void Coordinator::apply_audio_and_osc_settings()
     asr::VadParams peer_vp = mic_vp;
     peer_vp.threshold      = settings_.peer_vad_threshold;
     peer_vp.min_silence_ms = settings_.peer_vad_min_silence_ms;
+    peer_vp.soft_split_ms  = 4600; // Split crowded group chatter cleanly on brief breaths before 9.5s hard cut
+    peer_vp.soft_silence_ms = 160;
 
     const bool  echo_guard_on = settings_.echo_guard_enabled;
     const float echo_boost    = std::clamp(settings_.echo_guard_boost, 0.0f, 0.6f);
@@ -832,6 +861,13 @@ void Coordinator::apply_audio_and_osc_settings()
                                      ref_rms,
                                      echo_boost);
                 }
+                if (recorder_.active_mic_tap() && !probs.empty()) {
+                    const float mrms = last_mic_rms_.load(std::memory_order_relaxed);
+                    const bool  msp  = mic_seg_.is_speaking();
+                    for (float pr : probs) {
+                        recorder_.record_vad_frame(true, mrms, pr, msp);
+                    }
+                }
             },
             .reset_vad_state = [this] {
                 if (mic_ten_vad_) { mic_ten_vad_->reset_state(); }
@@ -839,6 +875,9 @@ void Coordinator::apply_audio_and_osc_settings()
             },
             .on_speech_start = [this] {
                 if (settings_.osc_enabled && settings_.osc_typing_indicator) { osc_.set_typing(true); }
+                if (recorder_.active_mic_tap()) {
+                    recorder_.record_event({0, "vad_start", "mic", {}, {}, {}, 0.0});
+                }
                 push_wake();
             },
             .on_partial_audio = [this](std::span<const float> s) {
@@ -854,6 +893,7 @@ void Coordinator::apply_audio_and_osc_settings()
         const std::lock_guard lock{peer_vad_mu_};
         peer_ns_.set_level(static_cast<audio::NoiseSuppressionLevel>(
             std::clamp(settings_.peer_noise_suppression, 0, 3)));
+        peer_agc_.configure(0.095f, 10.0f);
         peer_speaking_atomic_.store(false, std::memory_order_release);
         peer_seg_.configure(peer_vp, {
             .evaluate_probs = [this](std::span<const float> s, std::vector<float>& probs) {
@@ -861,6 +901,13 @@ void Coordinator::apply_audio_and_osc_settings()
                     (void)peer_ten_vad_->evaluate(s, probs);
                 } else if (peer_vad_model_ && peer_vad_model_->is_loaded()) {
                     (void)peer_vad_model_->evaluate(s, probs);
+                }
+                if (recorder_.active_peer_tap() && !probs.empty()) {
+                    const float prms = last_peer_rms_.load(std::memory_order_relaxed);
+                    const bool  psp  = peer_seg_.is_speaking();
+                    for (float pr : probs) {
+                        recorder_.record_vad_frame(false, prms, pr, psp);
+                    }
                 }
             },
             .reset_vad_state = [this] {
@@ -870,6 +917,9 @@ void Coordinator::apply_audio_and_osc_settings()
             .on_speech_start = [this] {
                 peer_speaking_atomic_.store(true, std::memory_order_release);
                 last_peer_voice_ms_.store(steady_now_ms(), std::memory_order_release);
+                if (recorder_.active_peer_tap()) {
+                    recorder_.record_event({0, "vad_start", "peer", {}, {}, {}, 0.0});
+                }
                 push_wake();
             },
             .on_partial_audio = [this](std::span<const float> s) {
@@ -933,7 +983,18 @@ void Coordinator::apply_audio_and_osc_settings()
                 last_mic_rms_wake_ms_.store(now_ms, std::memory_order_relaxed);
                 push_wake();
             }
+        },
+        [this](std::span<const float> raw, int sr, int ch) {
+            bool muted_now = false;
+            if (settings_.sync_vrchat_mute && vrchat_muted_.load(std::memory_order_acquire)) { muted_now = true; }
+            if (settings_.mic_mode == core::MicCaptureMode::push_to_talk && !ptt_down_.load(std::memory_order_acquire)) {
+                muted_now = true;
+            } else if (settings_.mic_mode == core::MicCaptureMode::push_to_mute && ptt_down_.load(std::memory_order_acquire)) {
+                muted_now = true;
+            }
+            recorder_.push_raw_mic(raw, sr, ch, muted_now);
         });
+        mic_cap_.set_raw_tap_enabled(recorder_.active_mic_tap());
     } else {
         last_mic_rms_.store(0.0f, std::memory_order_relaxed);
         push_wake();
@@ -953,7 +1014,11 @@ void Coordinator::apply_audio_and_osc_settings()
             const std::lock_guard lock{peer_vad_mu_};
             const float prev_rms = last_peer_rms_.load(std::memory_order_relaxed);
             peer_ns_.process(samples, peer_ns_buf_);
-            const float eff_rms = (peer_ns_.level() != audio::NoiseSuppressionLevel::off && !peer_ns_buf_.empty())
+            if (settings_.peer_auto_gain && !peer_ns_buf_.empty()) {
+                peer_agc_.process_inplace(peer_ns_buf_);
+            }
+            const float eff_rms = ((peer_ns_.level() != audio::NoiseSuppressionLevel::off || settings_.peer_auto_gain) &&
+                                   !peer_ns_buf_.empty())
                 ? audio::measure_levels(peer_ns_buf_).rms
                 : rms;
             last_peer_rms_.store(eff_rms, std::memory_order_relaxed);
@@ -971,7 +1036,12 @@ void Coordinator::apply_audio_and_osc_settings()
                 last_peer_rms_wake_ms_.store(now_ms, std::memory_order_relaxed);
                 push_wake();
             }
+        },
+        [this](std::span<const float> raw, int sr, int ch) {
+            recorder_.push_raw_peer(raw, sr, ch);
         });
+        peer_cap_.set_raw_tap_enabled(recorder_.active_peer_tap());
+        peer_cap_.set_center_focus_level(settings_.peer_center_focus);
     } else {
         last_peer_rms_.store(0.0f, std::memory_order_relaxed);
         peer_speaking_atomic_.store(false, std::memory_order_release);
@@ -994,6 +1064,20 @@ void Coordinator::poll_global_hotkeys()
         tts_passthrough_prev_ = pass_down;
     } else {
         tts_passthrough_prev_ = false;
+    }
+
+    if (settings_.recorder_ring_enabled && settings_.recorder_clip_hotkey_enabled &&
+        settings_.recorder_clip_chord.bound()) {
+        const bool clip_down = chord_held_global(settings_.recorder_clip_chord);
+        if (clip_down && !recorder_clip_prev_) {
+            if (save_recorder_incident_clip({})) {
+                recorder_hotkey_saved_toast_.store(true, std::memory_order_release);
+                push_wake();
+            }
+        }
+        recorder_clip_prev_ = clip_down;
+    } else {
+        recorder_clip_prev_ = false;
     }
 
     // Periodic lightweight housekeeping (every 4s): detect VRChat running, check idle VRAM auto-unload,
@@ -1229,6 +1313,51 @@ void Coordinator::asr_worker_loop(bool is_mic)
             (void)mic_gtcrn_.denoise_inplace(job.samples_16k);
         }
 
+        // Phase 3B Adaptive Acoustic Router on finalized VRChat Peer utterances:
+        // - With CED-Mini (~30 ms CPU): clean speech bypasses denoiser (0 distortion), singing/guitar/music
+        //   auto-engages DPDFNet 12 dB cap + tags `♪`, and optional pure-SFX guard drops non-speech soundpads.
+        // - Without CED-Mini: optional standalone DPDFNet 12 dB cap enhances noisy/musical peer audio safely.
+        bool peer_music_badge = false;
+        if (!is_mic && !job.is_partial) {
+            if (settings_.peer_ced_tagger_enabled && peer_ced_tagger_.is_loaded()) {
+                const auto tags = peer_ced_tagger_.classify(job.samples_16k);
+                if (tags.ok) {
+                    const bool pure_non_speech = (tags.music_prob >= 0.55f || tags.sfx_prob >= 0.45f) &&
+                                                 tags.speech_prob < 0.12f && tags.singing_prob < 0.12f;
+                    if (settings_.peer_skip_pure_sfx && pure_non_speech) {
+                        core::log::debug("AUDIO", "CED-Mini skipped pure non-speech burst ({}={:.2f}, speech={:.2f})",
+                                         tags.top_label, tags.top_prob, tags.speech_prob);
+                        if (recorder_.active_peer_tap()) {
+                            recorder_.record_event({0, "asr_filtered", "peer", {}, {},
+                                                    std::format("ced_pure_sfx: {}", tags.top_label), 0.0});
+                        }
+                        const std::lock_guard lock{state_mu_};
+                        snap_.live_peer_partial.clear();
+                        ++snap_.telemetry.hallucinations_dropped;
+                        continue;
+                    }
+                    const bool has_music_or_sfx = (tags.music_prob >= 0.35f || tags.singing_prob >= 0.25f ||
+                                                   tags.sfx_prob >= 0.30f);
+                    const bool run_dpdf         = has_music_or_sfx && peer_dpdfnet_.is_loaded();
+                    if (run_dpdf) {
+                        (void)peer_dpdfnet_.denoise_inplace(job.samples_16k);
+                    }
+                    if (tags.singing_prob >= 0.30f ||
+                        (tags.music_prob >= 0.55f && tags.music_prob >= tags.speech_prob * 0.75f)) {
+                        peer_music_badge = true;
+                    }
+                    if (has_music_or_sfx || peer_music_badge) {
+                        core::log::debug("AUDIO", "CED-Mini route: top={}({:.2f}) speech={:.2f} music={:.2f} sing={:.2f} sfx={:.2f} dpdf={} badge={}",
+                                         tags.top_label, tags.top_prob, tags.speech_prob, tags.music_prob,
+                                         tags.singing_prob, tags.sfx_prob, run_dpdf ? "on" : "off",
+                                         peer_music_badge ? "yes" : "no");
+                    }
+                }
+            } else if (settings_.peer_dpdfnet_enabled && peer_dpdfnet_.is_loaded()) {
+                (void)peer_dpdfnet_.denoise_inplace(job.samples_16k);
+            }
+        }
+
         asr::TranscribeRequest req{};
         req.samples_16k       = job.samples_16k;
         req.language          = auto_detect_peer ? std::string{"auto"} : std::string{lang_obj.code};
@@ -1292,6 +1421,10 @@ void Coordinator::asr_worker_loop(bool is_mic)
             if (!job.is_partial) {
                 core::log::debug("ASR", "Dropped [{}]: \"{}\" ({})",
                                  lang_obj.short_code, res.text, filtered.reject_reason);
+                if (recorder_.active_peer_tap()) {
+                    recorder_.record_event({0, "asr_filtered", is_mic ? "mic" : "peer",
+                                            res.text, {}, filtered.reject_reason, res.elapsed_ms});
+                }
                 if (is_mic && settings_.osc_enabled && settings_.osc_typing_indicator) {
                     osc_.set_typing(false);
                 }
@@ -1306,6 +1439,10 @@ void Coordinator::asr_worker_loop(bool is_mic)
             if (!job.is_partial) {
                 core::log::debug("ASR", "Dropped [{}]: \"{}\" (wrong language/script while locked)",
                                  lang_obj.short_code, filtered.cleaned_text);
+                if (recorder_.active_peer_tap()) {
+                    recorder_.record_event({0, "asr_filtered", "peer",
+                                            filtered.cleaned_text, {}, "locked_script_mismatch", res.elapsed_ms});
+                }
                 const std::lock_guard lock{state_mu_};
                 snap_.live_peer_partial.clear();
                 ++snap_.telemetry.hallucinations_dropped;
@@ -1317,7 +1454,10 @@ void Coordinator::asr_worker_loop(bool is_mic)
             ? res.detected_language
             : std::string{lang_obj.code};
         const auto&       eff_lang_obj  = core::find_language(eff_lang_code);
-        const std::string cleaned       = core::normalize_asr_text(filtered.cleaned_text, eff_lang_code, g_snap);
+        std::string       cleaned       = core::normalize_asr_text(filtered.cleaned_text, eff_lang_code, g_snap);
+        if (peer_music_badge && !cleaned.empty()) {
+            cleaned = "♪ " + cleaned;
+        }
 
         if (job.is_partial) {
             {
@@ -1349,6 +1489,10 @@ void Coordinator::asr_worker_loop(bool is_mic)
                         (auto_detect_peer && !res.detected_language.empty()) ? " [auto]" : "",
                         res.elapsed_ms,
                         cleaned);
+        if (recorder_.active_peer_tap()) {
+            recorder_.record_event({0, "asr_final", is_mic ? "mic" : "peer",
+                                    cleaned, {}, eff_lang_code, res.elapsed_ms});
+        }
 
         // Update rolling conversational ASR prompt memory (only with clean finalized text of >= 3 chars).
         if (core::text::utf8_char_count(cleaned) >= 3) {
@@ -1579,6 +1723,14 @@ void Coordinator::translate_and_dispatch(core::UtteranceDirection dir,
         session_.append(finalized);
     } else {
         core::log::error("LLM", "Translation failed ({}): {}", tres.engine_used, tres.error);
+    }
+    if (recorder_.active_peer_tap()) {
+        recorder_.record_event({0, "translation",
+                                dir == core::UtteranceDirection::outgoing ? "mic" : "peer",
+                                source_text,
+                                tres.ok ? tres.translation : tres.error,
+                                tres.engine_used,
+                                tres.elapsed_ms});
     }
     push_wake();
 }
@@ -2030,6 +2182,8 @@ void Coordinator::unload_sherpa_locked()
     mic_sherpa_.unload_model();
     peer_sherpa_.unload_model();
     mic_gtcrn_.unload();
+    peer_dpdfnet_.unload();
+    peer_ced_tagger_.unload();
     loaded_vad_path_.clear();
     {
         const std::lock_guard lock{mic_vad_mu_};
@@ -2070,6 +2224,12 @@ bool Coordinator::delete_model_safely(std::string_view id, std::string* err_out)
     }
     if (id == "gtcrn-denoiser") {
         mic_gtcrn_.unload();
+    }
+    if (id == "dpdfnet-baseline") {
+        peer_dpdfnet_.unload();
+    }
+    if (id == "ced-mini-tagger") {
+        peer_ced_tagger_.unload();
     }
     if (id == settings_.active_vad_id || id == "ten-vad") {
         loaded_vad_path_.clear();
@@ -2225,6 +2385,8 @@ PipelineSnapshot Coordinator::snapshot() const
                                                : (share_w ? whisper_.runtime_backend_label() : peer_whisper_.runtime_backend_label()));
     s.asr_backend_label     = s.mic_asr_loaded ? s.mic_asr_backend : s.peer_asr_backend;
     s.gtcrn_loaded          = mic_gtcrn_.is_loaded();
+    s.dpdfnet_loaded        = peer_dpdfnet_.is_loaded();
+    s.ced_tagger_loaded     = peer_ced_tagger_.is_loaded();
     {
         const std::lock_guard lock{mic_vad_mu_};
         s.ten_vad_loaded = (mic_ten_vad_ && mic_ten_vad_->is_loaded());
@@ -2235,7 +2397,95 @@ PipelineSnapshot Coordinator::snapshot() const
         const std::lock_guard lock{peer_vad_mu_};
         s.peer_speaking = peer_seg_.is_speaking();
     }
+    s.recorder = recorder_.status();
     return s;
+}
+
+core::Json Coordinator::build_recorder_settings_snapshot() const
+{
+    core::Json j = core::Json::object();
+    j.set("my_language", settings_.my_language);
+    j.set("target_language", settings_.target_language);
+    j.set("peer_auto_detect_lang", settings_.peer_auto_detect_lang);
+    j.set("active_mic_asr", settings_.active_whisper_id);
+    j.set("active_peer_asr", settings_.effective_peer_asr_id());
+    j.set("active_vad", settings_.active_vad_id);
+    j.set("mic_gain", static_cast<double>(settings_.mic_gain));
+    j.set("peer_gain", static_cast<double>(settings_.peer_gain));
+    j.set("mic_noise_suppression", settings_.mic_noise_suppression);
+    j.set("peer_noise_suppression", settings_.peer_noise_suppression);
+    j.set("gtcrn_mic_denoiser", settings_.gtcrn_mic_denoiser);
+    j.set("vad_threshold", static_cast<double>(settings_.vad_threshold));
+    j.set("peer_vad_threshold", static_cast<double>(settings_.peer_vad_threshold));
+    j.set("vad_min_silence_ms", settings_.vad_min_silence_ms);
+    j.set("peer_vad_min_silence_ms", settings_.peer_vad_min_silence_ms);
+    j.set("vad_min_speech_ms", settings_.vad_min_speech_ms);
+    j.set("vad_max_speech_ms", settings_.vad_max_speech_ms);
+    j.set("adaptive_endpoint", settings_.adaptive_endpoint);
+    j.set("peer_auto_gain", settings_.peer_auto_gain);
+    j.set("peer_center_focus", settings_.peer_center_focus);
+    j.set("peer_dpdfnet_enabled", settings_.peer_dpdfnet_enabled);
+    j.set("peer_ced_tagger_enabled", settings_.peer_ced_tagger_enabled);
+    j.set("peer_skip_pure_sfx", settings_.peer_skip_pure_sfx);
+    j.set("echo_guard_enabled", settings_.echo_guard_enabled);
+    j.set("echo_guard_boost", static_cast<double>(settings_.echo_guard_boost));
+    j.set("primary_provider", core::provider_display_name(settings_.primary_provider));
+    j.set("local_llm_id", settings_.active_local_llm_id);
+    j.set("gpu_name", sys_.gpu_name);
+    j.set("cpu_threads", static_cast<int>(sys_.cpu_threads));
+    return j;
+}
+
+void Coordinator::apply_recorder_settings()
+{
+    audio::FlightRecorderConfig cfg{};
+    cfg.root_dir        = core::paths::recordings_dir();
+    cfg.ring_enabled    = settings_.recorder_ring_enabled;
+    cfg.ring_seconds    = settings_.recorder_ring_seconds;
+    cfg.include_mic     = settings_.recorder_include_mic;
+    cfg.session_quality = static_cast<audio::RecorderSessionQuality>(
+        std::clamp(settings_.recorder_session_quality, 0, 1));
+    cfg.max_disk_mb     = settings_.recorder_max_disk_mb;
+    recorder_.configure(cfg);
+    peer_cap_.set_raw_tap_enabled(recorder_.active_peer_tap());
+    mic_cap_.set_raw_tap_enabled(recorder_.active_mic_tap());
+}
+
+bool Coordinator::save_recorder_incident_clip(std::string tag)
+{
+    return recorder_.save_incident_clip(std::move(tag), build_recorder_settings_snapshot());
+}
+
+bool Coordinator::tag_last_recorder_incident(std::string tag)
+{
+    return recorder_.tag_last_incident(std::move(tag));
+}
+
+bool Coordinator::start_recorder_session()
+{
+    const bool ok = recorder_.start_session(build_recorder_settings_snapshot());
+    peer_cap_.set_raw_tap_enabled(recorder_.active_peer_tap());
+    mic_cap_.set_raw_tap_enabled(recorder_.active_mic_tap());
+    return ok;
+}
+
+void Coordinator::stop_recorder_session()
+{
+    recorder_.stop_session();
+    peer_cap_.set_raw_tap_enabled(recorder_.active_peer_tap());
+    mic_cap_.set_raw_tap_enabled(recorder_.active_mic_tap());
+}
+
+void Coordinator::delete_all_recordings()
+{
+    recorder_.delete_all_recordings_async();
+    peer_cap_.set_raw_tap_enabled(recorder_.active_peer_tap());
+    mic_cap_.set_raw_tap_enabled(recorder_.active_mic_tap());
+}
+
+bool Coordinator::take_recorder_hotkey_toast() noexcept
+{
+    return recorder_hotkey_saved_toast_.exchange(false, std::memory_order_acq_rel);
 }
 
 core::SystemInfo Coordinator::sysinfo() const

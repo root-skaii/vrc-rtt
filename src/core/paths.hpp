@@ -21,6 +21,8 @@ namespace vrctt::core::paths {
 [[nodiscard]] std::string sherpa_runtime_dir();
 [[nodiscard]] std::string logs_dir();
 [[nodiscard]] std::string sessions_dir();
+// Local-only audio research recordings (%LOCALAPPDATA%\VRC-RTT\recordings or <exe_dir>\recordings).
+[[nodiscard]] std::string recordings_dir();
 
 [[nodiscard]] std::string settings_file();
 [[nodiscard]] std::string ui_state_file();

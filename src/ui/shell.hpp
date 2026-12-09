@@ -57,6 +57,7 @@ public:
     [[nodiscard]] NavTab tab() const noexcept { return tab_; }
     void                 set_tab(NavTab t) noexcept { tab_ = t; }
     void                 set_settings_subtab(int idx) noexcept { settings_subtab_ = idx; }
+    void                 set_diag_subtab(int idx) noexcept { diag_subtab_ = idx; }
 
 private:
     struct FinishedDownload {
@@ -111,6 +112,8 @@ private:
 
     NavTab tab_{NavTab::live};
     int    settings_subtab_{0};
+    int    diag_subtab_{0};       // 0 = Telemetry & Logs, 1 = Audio Recorder
+    bool   pending_delete_recordings_{false};
     int    models_s2t_tab_{0};    // 0 = My Mic S2T, 1 = VRChat Target S2T
     int    models_s2t_filter_{0}; // 0 = Compatible, 1 = All, 2 = Installed
     int    models_llm_filter_{0}; // 0 = All, 1 = Dedicated MT, 2 = Chat LLM, 3 = Installed

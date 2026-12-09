@@ -77,8 +77,8 @@ private:
     std::mutex        mu_;
 };
 
-// Neural speech enhancer backed by GTCRN (`gtcrn_simple.onnx`, ~48K params, <10 ms CPU per utterance).
-// Strips non-stationary VRChat noises (mechanical keyboards, mouse clicks, controller clacks, fans) before ASR.
+// Neural speech enhancer backed by GTCRN (`gtcrn_simple.onnx`) or DPDFNet (`dpdfnet_baseline.onnx`, with `attenuation_limit_db`).
+// DPDFNet capped at 12 dB suppresses guitar/soundpad/room noise while keeping speech & singing formants intact.
 class SherpaGtcrnDenoiser {
 public:
     SherpaGtcrnDenoiser() = default;
@@ -86,18 +86,62 @@ public:
     SherpaGtcrnDenoiser(const SherpaGtcrnDenoiser&)            = delete;
     SherpaGtcrnDenoiser& operator=(const SherpaGtcrnDenoiser&) = delete;
 
-    bool load(std::string_view sherpa_dll_path, std::string_view model_path, int n_threads = 2);
+    bool load(std::string_view sherpa_dll_path, std::string_view model_path, int n_threads = 1);
+    bool load_dpdfnet(std::string_view sherpa_dll_path,
+                      std::string_view model_path,
+                      float            attenuation_limit_db = 12.0f,
+                      int              n_threads            = 1);
     void unload();
-    [[nodiscard]] bool is_loaded() const noexcept { return loaded_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool        is_loaded() const noexcept { return loaded_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool        is_dpdfnet() const noexcept { return is_dpdfnet_.load(std::memory_order_acquire); }
     [[nodiscard]] std::string loaded_model_path() const;
 
     // Denoises `samples_16k` in-place. Returns true if enhanced audio replaced the input buffer.
     bool denoise_inplace(std::vector<float>& samples_16k);
 
 private:
-    const void*       sd_{nullptr};
-    std::string       model_path_;
-    std::atomic<bool> loaded_{false};
+    const void*        sd_{nullptr};
+    std::string        model_path_;
+    std::atomic<bool>  loaded_{false};
+    std::atomic<bool>  is_dpdfnet_{false};
+    mutable std::mutex mu_;
+};
+
+// Lightweight AudioSet acoustic scene summary from CED-Mini (`~0.011x` RTF CPU = ~30 ms per utterance).
+struct AudioSceneTags {
+    bool        ok{};
+    float       speech_prob{};  // Speech / Conversation / Male/Female speech / Narration
+    float       music_prob{};   // Music / Musical instrument / Guitar / Plucked string / Background music
+    float       singing_prob{}; // Singing / Choir / Chant / Vocal music
+    float       sfx_prob{};     // Sound effect / Siren / Horn / Explosion / Applause / Screaming
+    std::string top_label;
+    float       top_prob{};
+};
+
+// Fast CPU Audio Event Tagger backed by `sherpa-onnx` CED-Mini (`model.int8.onnx` + `class_labels_indices.csv`).
+// Enables adaptive acoustic routing: bypasses denoiser on clean speech, engages DPDFNet 12 dB on singing/music,
+// and optionally skips pure non-speech soundpad SFX bursts without cutting real singers.
+class SherpaAudioTagger {
+public:
+    SherpaAudioTagger() = default;
+    ~SherpaAudioTagger();
+    SherpaAudioTagger(const SherpaAudioTagger&)            = delete;
+    SherpaAudioTagger& operator=(const SherpaAudioTagger&) = delete;
+
+    bool load(std::string_view sherpa_dll_path,
+              std::string_view ced_model_path,
+              std::string_view labels_csv_path,
+              int              n_threads = 1);
+    void unload();
+    [[nodiscard]] bool        is_loaded() const noexcept { return loaded_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::string loaded_model_path() const;
+
+    [[nodiscard]] AudioSceneTags classify(std::span<const float> samples_16k, int top_k = 6);
+
+private:
+    const void*        tagger_{nullptr};
+    std::string        model_path_;
+    std::atomic<bool>  loaded_{false};
     mutable std::mutex mu_;
 };
 

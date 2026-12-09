@@ -130,6 +130,63 @@ bool is_isolated_noise_or_laugh(std::string_view s)
            core_tok == "аа";
 }
 
+// Rejects VAD-clipped single-character non-standalone fragments (e.g. "す。", "で。", "う。", "С", "Т")
+// that cause translators to hallucinate entire sentences, while preserving genuine single-char words
+// like Chinese "好"/"对"/"不" and Russian "Я".
+bool is_clipped_single_char_fragment(std::string_view s)
+{
+    const std::string folded = core::fold_utf8_case_same_len(s);
+    std::string       core_tok;
+    core_tok.reserve(folded.size());
+    std::size_t cp_count = 0;
+    for (std::size_t i = 0; i < folded.size();) {
+        const std::size_t      len = utf8_cp_len(static_cast<unsigned char>(folded[i]));
+        const std::size_t      end = std::min(folded.size(), i + len);
+        const std::string_view cp  = std::string_view{folded}.substr(i, end - i);
+        if (!is_trim_punct(cp)) {
+            core_tok.append(cp);
+            ++cp_count;
+            if (cp_count > 1) { return false; }
+        }
+        i = end;
+    }
+    if (cp_count != 1) { return false; }
+
+    // Decode the single UTF-8 codepoint
+    const auto b0 = static_cast<unsigned char>(core_tok[0]);
+    char32_t   cp = 0;
+    if (b0 < 0x80u) {
+        cp = b0;
+    } else if ((b0 & 0xe0u) == 0xc0u && core_tok.size() == 2) {
+        cp = (static_cast<char32_t>(b0 & 0x1fu) << 6) |
+             static_cast<char32_t>(static_cast<unsigned char>(core_tok[1]) & 0x3fu);
+    } else if ((b0 & 0xf0u) == 0xe0u && core_tok.size() == 3) {
+        cp = (static_cast<char32_t>(b0 & 0x0fu) << 12) |
+             (static_cast<char32_t>(static_cast<unsigned char>(core_tok[1]) & 0x3fu) << 6) |
+             static_cast<char32_t>(static_cast<unsigned char>(core_tok[2]) & 0x3fu);
+    }
+
+    // Single Hiragana or Katakana (e.g. "す", "で", "う", "て", "に", "の", "っ") are almost never complete sentences.
+    if ((cp >= 0x3041u && cp <= 0x309Fu) || (cp >= 0x30A1u && cp <= 0x30FFu)) {
+        return true;
+    }
+
+    // Single Cyrillic consonant (e.g. "с", "т", "к", "п", "в", "н", "м", "р") is a clipped syllable; keep "я".
+    static constexpr std::array<std::string_view, 24> k_cyr_cons = {
+        "б", "в", "г", "д", "ж", "з", "й", "к", "л", "м", "н", "п",
+        "р", "с", "т", "ф", "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь",
+    };
+    if (std::find(k_cyr_cons.begin(), k_cyr_cons.end(), core_tok) != k_cyr_cons.end()) {
+        return true;
+    }
+
+    // Single ASCII consonant (e.g. "s", "t", "c", "k") is a clipped burst/breath.
+    if (cp >= 'a' && cp <= 'z' && cp != 'a' && cp != 'i' && cp != 'o' && cp != 'u') {
+        return true;
+    }
+    return false;
+}
+
 bool is_sentence_terminator(std::string_view cp) noexcept
 {
     return cp == "." || cp == "!" || cp == "?" || cp == "。" || cp == "！" || cp == "？";
@@ -532,6 +589,10 @@ FilterDecision filter_asr_output(std::string_view                raw_text,
         d.reject_reason = "non-speech laugh/filler";
         return d;
     }
+    if (is_clipped_single_char_fragment(d.cleaned_text)) {
+        d.reject_reason = "clipped single-char fragment";
+        return d;
+    }
     for (const auto& phrase : blocklist) {
         if (!phrase.empty() && contains_case_insensitive(d.cleaned_text, phrase)) {
             d.reject_reason = "hallucination blocklist: " + phrase;
@@ -622,6 +683,22 @@ bool matches_locked_asr_script(std::string_view text, std::string_view lang_code
     if (lang_code.empty() || lang_code == "auto") { return true; }
     const unsigned mask = detect_utf8_scripts(text);
     if (mask == script_none) { return true; }
+
+    // Allow universal cross-language VRChat/gaming loanwords even when locked to a non-Latin script (e.g. "Okay." in RU).
+    if (mask == script_latin) {
+        std::string tok;
+        tok.reserve(text.size());
+        for (unsigned char c : text) {
+            if (std::isalnum(c)) { tok.push_back(static_cast<char>(std::tolower(c))); }
+        }
+        static constexpr std::array<std::string_view, 16> k_universal = {
+            "ok", "okay", "gg", "afk", "brb", "vr", "vrc", "vrchat",
+            "fps", "ping", "dm", "npc", "lol", "omg", "wow", "wtf",
+        };
+        if (std::find(k_universal.begin(), k_universal.end(), tok) != k_universal.end()) {
+            return true;
+        }
+    }
 
     struct LangScriptRule {
         std::string_view code;

@@ -157,6 +157,11 @@ struct Settings {
     int            vad_min_speech_ms{180};
     int            vad_max_speech_ms{9500};
     bool           adaptive_endpoint{false};  // Optional: ~30% shorter silence wait on <1.8s replies (may split 300ms pauses)
+    bool           peer_auto_gain{true};      // Noise-floor-aware pre-VAD streaming AGC for quiet/distant VRChat avatars
+    int            peer_center_focus{0};      // VRChat 3D Stereo Center-Focus: 0=Off, 1=Gentle, 2=Focused
+    bool           peer_dpdfnet_enabled{false};    // Optional: DPDFNet Baseline (12 dB cap) for guitar/soundpad/noisy peer voices
+    bool           peer_ced_tagger_enabled{false}; // Optional: CED-Mini smart router (clean bypass / music->DPDFNet / ♪ tag)
+    bool           peer_skip_pure_sfx{false};      // Optional (with CED-Mini): skip pure non-speech soundpad/instrumental bursts
     bool           gtcrn_mic_denoiser{false}; // Optional: neural GTCRN denoiser for noisy mics (~0.09x RTF CPU)
     bool           sync_vrchat_mute{true};
 
@@ -255,6 +260,15 @@ struct Settings {
     // Logging & Privacy
     bool file_log_enabled{true};
     bool save_session_jsonl{true};
+
+    // Local Audio Flight Recorder (strictly local-only, off by default)
+    bool              recorder_ring_enabled{false};
+    int               recorder_ring_seconds{45};   // 15..90 s rolling raw float32 RAM buffer
+    bool              recorder_include_mic{false}; // Peer ON by default when active; Mic opt-in
+    bool              recorder_clip_hotkey_enabled{true};
+    strata::key_chord recorder_clip_chord{strata::key::f10, true, true, false}; // Ctrl+Shift+F10
+    int               recorder_session_quality{0}; // 0 = 16 kHz Mono PCM16, 1 = 48 kHz Stereo PCM16
+    int               recorder_max_disk_mb{2048};  // Auto-prune oldest continuous sessions above cap
 
     Settings() noexcept : accent_rgb{0x6d8cffu} {}
 
