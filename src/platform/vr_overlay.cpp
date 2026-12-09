@@ -388,7 +388,7 @@ void VrOverlay::step(const pipeline::PipelineSnapshot& snap,
     // 2. Drain SteamVR events (handles clean quit + controller role changes).
     if (!impl_->overlay.poll_events()) {
         core::log::info("VR", "SteamVR requested quit; detaching VR overlay cleanly");
-        impl_->disconnect_overlay(VrOverlayStatus::waiting_for_steamvr, "SteamVR closed — waiting to reconnect");
+        impl_->disconnect_overlay(VrOverlayStatus::waiting_for_steamvr, "SteamVR closed  waiting to reconnect");
         impl_->last_probe_tp = now;
         return;
     }
@@ -504,10 +504,10 @@ void VrOverlay::step(const pipeline::PipelineSnapshot& snap,
 
     // Update human-readable status message.
     if (!impl_->overlay.anchor_tracked()) {
-        impl_->status_msg = std::format("Connected — {} not tracked",
+        impl_->status_msg = std::format("Connected  {} not tracked",
                                         core::vr_anchor_short_badge(settings.vr_overlay_anchor));
     } else if (impl_->grabber.grabbing()) {
-        impl_->status_msg = "Connected — Moving World Overlay";
+        impl_->status_msg = "Connected  Moving World Overlay";
     } else {
         impl_->status_msg = std::format("Connected ({})", core::vr_anchor_short_badge(settings.vr_overlay_anchor));
     }

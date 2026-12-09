@@ -1588,7 +1588,7 @@ void Shell::draw_glossary_settings_view(Painter& p, const pipeline::PipelineSnap
                                     auto cf = ui.with_font(fonts_.caption);
                                     ui.text_wrapped_colored(
                                         pal.warning,
-                                        "Tip: Enter the exact words spoken in your 3-10s clean WAV clip (no music/silence tail) — leaving transcript blank makes GPT-SoVITS sound breathy or trail off.");
+                                        "Tip: Enter the exact words spoken in your 3-10s clean WAV clip (no music/silence tail)  leaving transcript blank makes GPT-SoVITS sound breathy or trail off.");
                                 }
                             } else if (is_fish_speech) {
                                 if (dl_fish_busy) {

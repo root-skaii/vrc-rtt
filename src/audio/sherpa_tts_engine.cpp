@@ -262,7 +262,7 @@ void resolve_single_english_token(std::string_view                       raw,
     if (raw.empty() || depth > 4) { return; }
     const std::string lo = core::text::to_lower_ascii(raw);
 
-    // 1. Exact lexicon hit — preserve original casing/pronunciation verbatim.
+    // 1. Exact lexicon hit  preserve original casing/pronunciation verbatim.
     if (known.find(lo) != known.end()) {
         out_tokens.emplace_back(raw);
         return;
